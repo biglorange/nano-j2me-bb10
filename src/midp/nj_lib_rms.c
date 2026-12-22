@@ -572,6 +572,7 @@ static void rs_path(nj_vm *vm, const char *name, char *out, nj_u4 cap)
     const char *dir = (vm->port && vm->port->rms_dir) ? vm->port->rms_dir : ".";
     const char *orig = name;
     nj_u4 n = 0u;
+    (void)orig;
     int first = 1;
 
     while (*dir && n + 1u < cap) {
