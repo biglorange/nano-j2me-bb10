@@ -59,6 +59,8 @@
 #                  rumble interface
 #  16. no-rumble   step 12 runs with the frontend refusing the interface and
 #                  asserts the core logs no rumble error/warning ("silent no-op")
+#  17. fast-forward unsupported: the frontend returns false for
+#                  GET_FASTFORWARDING; the core must ask only once
 #
 # Exit codes: 0 all checks passed, 1 at least one check failed, 2 setup error
 # (missing core/fixture, compile failure, nothing to run).
@@ -401,6 +403,17 @@ if [ -f "$FIXTURES/nokiademo.jar" ]; then
       --rumble-check --save-dir "$WORK/save-nokia-rumble"
 else
    skip "Nokia DeviceControl rumble: missing tests/fixtures/nokiademo.jar"
+fi
+
+# Old RetroArch frontends reject the experimental GET_FASTFORWARDING command.
+# The core must remember the refusal instead of calling it every frame (which
+# made verbose frontends log thousands of "Environ UNSUPPORTED (#65585)").
+if [ -n "$CYCLE_JAR" ]; then
+   run_one "GET_FASTFORWARDING unsupported is queried once (30 frames)" \
+      --core "$CORE" --jar "$CYCLE_JAR" --frames 30 \
+      --fastforward-unsupported --save-dir "$WORK/save-ff-unsupported"
+else
+   skip "fast-forward unsupported query check: no jar fixture available"
 fi
 
 say ""

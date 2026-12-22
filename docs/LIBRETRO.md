@@ -790,6 +790,11 @@ frontend can reacquire the audio/clock lock before the VM thread it just woke
 is scheduled, and the game does not actually speed up. 1 ms still allows about
 16x, which is well above the 2x-10x users normally want.
 
+Older frontends (notably RetroArch 1.3.6) reject the experimental
+`GET_FASTFORWARDING` command with `false` and log every unsupported query. The
+core now remembers a refusal, so such a frontend is queried once instead of on
+every frame; frontends that support the command are still polled live.
+
 Verified with the headless frontend at 0 Hz (back-to-back `retro_run`, like the
 frontend in fast-forward): a 300-frame self-paced probe reports its normal
 5000 ms of game time in ~0.5 s of wall time, while the same run without

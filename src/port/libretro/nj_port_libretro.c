@@ -443,6 +443,7 @@ typedef struct nj_lr {
     int                      rumble_active;
     int                      rumble_sent;
     int                      fastforward;   /* frontend fast-forward */
+    int                      fastforward_supported; /* 0 unknown, 1 yes, -1 no */
     int                      deterministic; /* fixed timestep + virtual clock */
     enum retro_rumble_effect rumble_motor;
     uint16_t                 rumble_strength;
@@ -4803,6 +4804,8 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
     nj_lr *s = core();
 
     s->environ_cb = cb;
+    s->fastforward = 0;
+    s->fastforward_supported = 0;
     if (!s->sync_ready) {
         lr_mutex_init(&s->lock);
         lr_cond_init(&s->cond);
@@ -5040,8 +5043,16 @@ RETRO_API void retro_run(void)
          * advance exactly one 60 Hz frame per call instead; audio follows the
          * same delta, so the frontend gets sped-up (or muted) sound rather
          * than a stream that drifts behind the game. */
-        if (s->environ_cb) {
-            (void)s->environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &ff);
+        /* Older frontends reject the experimental command and log each
+         * unsupported call. Remember a refusal so it is queried once rather
+         * than once per frame; supported frontends are still polled live. */
+        if (s->environ_cb && s->fastforward_supported != -1) {
+            if (s->environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &ff))
+                s->fastforward_supported = 1;
+            else {
+                s->fastforward_supported = -1;
+                ff = false;
+            }
         }
         if (ff != (s->fastforward != 0)) {
             s->fastforward = ff ? 1 : 0;
