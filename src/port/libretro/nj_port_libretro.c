@@ -47,6 +47,19 @@
 #endif
 
 #include <math.h>
+#if defined(__QNX__)
+/* QNX math.h turns these libm names into function-like macros, which collide
+ * with the plain declarations in nj_libc.h and with nj_port::log(). */
+#  undef log
+#  undef log10
+#  undef sin
+#  undef cos
+#  undef sinh
+#  undef cosh
+#  ifdef log2
+#    undef log2
+#  endif
+#endif
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
