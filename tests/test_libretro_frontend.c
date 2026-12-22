@@ -140,12 +140,16 @@ struct config
     * and runahead both spend this cost per stored/restored frame, so the
     * number describes what those frontend features can afford. */
    unsigned serialize_timing;
+   /* --pixel-format xrgb8888 forces the core's 32-bit fallback format; the
+    * default RGB565 also covers the 1.125x/2.25x Q10 RGB565 path. */
+   enum retro_pixel_format pixel_format;
 };
 
 static struct config cfg = {
    .frames = 180u,
    .min_nonblack = 1u,
-   .timeout_s = 30
+   .timeout_s = 30,
+   .pixel_format = RETRO_PIXEL_FORMAT_RGB565
 };
 
 /* ------------------------------------------------------------------ */
@@ -625,6 +629,40 @@ static const char *find_option_default(const char *key)
    return NULL;
 }
 
+static const char *effective_option_value(const char *key)
+{
+   const char *v = find_override(key);
+   if (v)
+      return v;
+   return find_option_default(key);
+}
+
+static int option_is_enabled(const char *key)
+{
+   const char *v = effective_option_value(key);
+   return v != NULL && strcmp(v, "enabled") == 0;
+}
+
+/* Plan A outputs a 2x physical-resolution frame.  Letterbox uses the larger
+ * rotated canvas side as a square; non-letterbox uses rotated native size. */
+static void expected_output_geometry(unsigned canvas_w, unsigned canvas_h,
+                                     int letterbox, unsigned *out_w,
+                                     unsigned *out_h)
+{
+   const unsigned scale = 2u;
+   if (letterbox)
+   {
+      unsigned side = canvas_w > canvas_h ? canvas_w : canvas_h;
+      *out_w = side * scale;
+      *out_h = side * scale;
+   }
+   else
+   {
+      *out_w = canvas_w * scale;
+      *out_h = canvas_h * scale;
+   }
+}
+
 /* ------------------------------------------------------------------ */
 /* Logging                                                             */
 /* ------------------------------------------------------------------ */
@@ -751,7 +789,7 @@ static bool RETRO_CALLCONV h_environment(unsigned cmd, void *data)
          g.env.pixel_format_set = 1;
          g.env.pixel_format_calls++;
          g.env.pixel_format = *(const enum retro_pixel_format *)data;
-         return true;
+         return g.env.pixel_format == cfg.pixel_format;
 
       case (RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS & 0xffffu):
       {
@@ -1129,14 +1167,25 @@ static void dump_frame_ppm(const char *dir, unsigned long long index,
       const unsigned char *row = frame + (size_t)y * pitch;
       for (x = 0; x < width; x++)
       {
-         unsigned v = (unsigned)row[x * 2] | ((unsigned)row[x * 2 + 1] << 8);
          unsigned char rgb[3];
-         unsigned r = (v >> 11) & 0x1fu;
-         unsigned g = (v >> 5) & 0x3fu;
-         unsigned b = v & 0x1fu;
-         rgb[0] = (unsigned char)((r * 255u + 15u) / 31u);
-         rgb[1] = (unsigned char)((g * 255u + 31u) / 63u);
-         rgb[2] = (unsigned char)((b * 255u + 15u) / 31u);
+         if (cfg.pixel_format == RETRO_PIXEL_FORMAT_XRGB8888)
+         {
+            const unsigned char *p = row + (size_t)x * 4;
+            rgb[0] = p[2];
+            rgb[1] = p[1];
+            rgb[2] = p[0];
+         }
+         else
+         {
+            unsigned v = (unsigned)row[x * 2] |
+                         ((unsigned)row[x * 2 + 1] << 8);
+            unsigned r = (v >> 11) & 0x1fu;
+            unsigned g = (v >> 5) & 0x3fu;
+            unsigned b = v & 0x1fu;
+            rgb[0] = (unsigned char)((r * 255u + 15u) / 31u);
+            rgb[1] = (unsigned char)((g * 255u + 31u) / 63u);
+            rgb[2] = (unsigned char)((b * 255u + 15u) / 31u);
+         }
          fwrite(rgb, 1, 3, f);
       }
    }
@@ -1164,20 +1213,23 @@ static void RETRO_CALLCONV h_video(const void *data, unsigned width,
       s->video_geometry_bad++;
       return;
    }
-   if (pitch < (size_t)width * 2)
    {
-      s->video_pitch_bad++;
-      if (s->video_pitch_bad == 1)
-         printf("[video] pitch %zu is smaller than width*2=%u\n", pitch,
-                width * 2);
-      return;
-   }
-   if (pitch != (size_t)width * 2)
-   {
-      s->video_pitch_bad++;
-      if (s->video_pitch_bad == 1)
-         printf("[video] pitch %zu != width*2=%u (RGB565 frames must be "
-                "tightly packed per row)\n", pitch, width * 2);
+      unsigned bpp = cfg.pixel_format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4u : 2u;
+      if (pitch < (size_t)width * bpp)
+      {
+         s->video_pitch_bad++;
+         if (s->video_pitch_bad == 1)
+            printf("[video] pitch %zu is smaller than width*%u=%u\n", pitch,
+                   bpp, width * bpp);
+         return;
+      }
+      if (pitch != (size_t)width * bpp)
+      {
+         s->video_pitch_bad++;
+         if (s->video_pitch_bad == 1)
+            printf("[video] pitch %zu != width*%u=%u (frames must be "
+                   "tightly packed per row)\n", pitch, bpp, width * bpp);
+      }
    }
    if (g.have_geometry &&
        (width != g.expected_width || height != g.expected_height))
@@ -1193,6 +1245,8 @@ static void RETRO_CALLCONV h_video(const void *data, unsigned width,
       uint64_t hash = 1469598103934665603ULL;
       unsigned long long nonblack = 0;
       unsigned y, x, row_bytes = width * 2;
+      if (cfg.pixel_format == RETRO_PIXEL_FORMAT_XRGB8888)
+         row_bytes = width * 4;
 
       hash = fnv1a(hash, (unsigned char)(width & 0xff));
       hash = fnv1a(hash, (unsigned char)(height & 0xff));
@@ -1876,11 +1930,23 @@ static void check_after_load(int cycle)
    const struct retro_game_geometry *geom;
    unsigned want_w = cfg.screen_expect_w ? cfg.screen_expect_w : 240u;
    unsigned want_h = cfg.screen_expect_h ? cfg.screen_expect_h : 320u;
-   unsigned rot_w = want_h, rot_h = want_w;
+   unsigned plain_w, plain_h, rot_w, rot_h;
+   const char *rot_value;
+   int letterbox = option_is_enabled("nano_j2me_letterbox");
    int portrait, rotated_ok, base_ok;
-   int rot_swaps = cfg.rotation_expect_set &&
-                   (cfg.rotation_expect_code == 1 ||
-                    cfg.rotation_expect_code == 3);
+   int rot_swaps, plain_allowed;
+
+   if (cfg.rotation_expect_set)
+      rot_swaps = cfg.rotation_expect_code == 1 ||
+                  cfg.rotation_expect_code == 3;
+   else
+   {
+      rot_value = effective_option_value("nano_j2me_rotation");
+      rot_swaps = rot_value && (strcmp(rot_value, "90") == 0 ||
+                                strcmp(rot_value, "270") == 0);
+   }
+   expected_output_geometry(want_w, want_h, letterbox, &plain_w, &plain_h);
+   expected_output_geometry(want_h, want_w, letterbox, &rot_w, &rot_h);
 
    memset(&av, 0, sizeof(av));
    api.get_system_av_info(&av);
@@ -1899,20 +1965,24 @@ static void check_after_load(int cycle)
           av.geometry.max_width, av.geometry.max_height,
           av.timing.fps, av.timing.sample_rate, av.geometry.aspect_ratio);
 
-   portrait = (av.geometry.base_width == want_w &&
-               av.geometry.base_height == want_h);
+   portrait = (av.geometry.base_width == plain_w &&
+               av.geometry.base_height == plain_h);
    rotated_ok = rot_swaps &&
                 av.geometry.base_width == rot_w &&
                 av.geometry.base_height == rot_h;
-   base_ok = portrait || rotated_ok;
+   /* With 90/270 requested, unrotated dimensions are only valid if the core
+    * asked the frontend to perform that rotation (SET_ROTATION).  A core that
+    * rotates internally must report the swapped geometry. */
+   plain_allowed = !rot_swaps || g.env.rotation_set;
+   base_ok = (portrait && plain_allowed) || rotated_ok;
 
    check(cfg.screen_expect_w ? "av_screen_option_geometry"
-                             : "av_base_geometry_240x320",
+                             : "av_base_geometry_hd",
          base_ok,
-         "base=%ux%u expected %ux%u (rotated %ux%u accepted when the core "
-         "rotates internally for --rotation 90/270)",
-         av.geometry.base_width, av.geometry.base_height, want_w, want_h,
-         rot_w, rot_h);
+         "base=%ux%u expected %ux%u (rotated %ux%u when internally rotated; "
+         "plain only if SET_ROTATION; letterbox=%d)",
+         av.geometry.base_width, av.geometry.base_height, plain_w, plain_h,
+         rot_w, rot_h, letterbox);
 
    check("av_max_geometry_at_least_base",
          av.geometry.max_width >= av.geometry.base_width &&
@@ -1930,12 +2000,20 @@ static void check_after_load(int cycle)
    check("av_sample_rate_44100", av.timing.sample_rate == 44100.0,
          "sample_rate=%.3f expected 44100", av.timing.sample_rate);
 
-   check("env_pixel_format_rgb565",
-         g.env.pixel_format_set &&
-            g.env.pixel_format == RETRO_PIXEL_FORMAT_RGB565,
-         "SET_PIXEL_FORMAT called=%d value=%d (RGB565=%d)",
-         g.env.pixel_format_set, (int)g.env.pixel_format,
-         (int)RETRO_PIXEL_FORMAT_RGB565);
+   if (cfg.pixel_format == RETRO_PIXEL_FORMAT_XRGB8888)
+      check("env_pixel_format_xrgb8888",
+            g.env.pixel_format_set &&
+               g.env.pixel_format == RETRO_PIXEL_FORMAT_XRGB8888,
+            "SET_PIXEL_FORMAT called=%d value=%d (XRGB8888=%d)",
+            g.env.pixel_format_set, (int)g.env.pixel_format,
+            (int)RETRO_PIXEL_FORMAT_XRGB8888);
+   else
+      check("env_pixel_format_rgb565",
+            g.env.pixel_format_set &&
+               g.env.pixel_format == RETRO_PIXEL_FORMAT_RGB565,
+            "SET_PIXEL_FORMAT called=%d value=%d (RGB565=%d)",
+            g.env.pixel_format_set, (int)g.env.pixel_format,
+            (int)RETRO_PIXEL_FORMAT_RGB565);
 
    if (g.env.set_geometry_calls || g.env.set_av_info_calls)
    {
@@ -2017,8 +2095,9 @@ static void check_session(int cycle)
    check("video_frame_nonnull", s->video_null == 0,
          "%llu NULL frame callback(s)", s->video_null);
 
-   check("video_pitch_width_times_2", s->video_pitch_bad == 0,
-         "%llu frame(s) with pitch != width*2 for RGB565", s->video_pitch_bad);
+   check("video_pitch_width_times_bpp", s->video_pitch_bad == 0,
+         "%llu frame(s) with pitch != width*bytes_per_pixel",
+         s->video_pitch_bad);
 
    if (s->video_calls > 0 && g.have_geometry)
       check("video_frame_geometry", s->video_geometry_bad == 0,
@@ -2681,6 +2760,8 @@ static void usage(FILE *out, const char *argv0)
            "  --expect-locale S  require the fixture to report this "
            "microedition.locale\n"
            "  --cycle            load/run/unload twice in the same process\n"
+           "  --pixel-format F   rgb565 (default) or xrgb8888 (force 32-bit "
+           "fallback)\n"
            "  --rotation N       expect SET_ROTATION for N degrees "
            "(0/90/180/270) or raw code 0..3\n"
            "  --set k=v          core option override, repeatable\n"
@@ -2779,6 +2860,16 @@ static int parse_args(int argc, char **argv)
       }
       else if (strcmp(arg, "--no-pace") == 0)
          cfg.pace_us = 0;
+      else if (strcmp(arg, "--pixel-format") == 0 && i + 1 < argc)
+      {
+         const char *fmt = argv[++i];
+         if (strcmp(fmt, "rgb565") == 0)
+            cfg.pixel_format = RETRO_PIXEL_FORMAT_RGB565;
+         else if (strcmp(fmt, "xrgb8888") == 0)
+            cfg.pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
+         else
+            goto bad_value;
+      }
       else if (strcmp(arg, "--audio-required") == 0)
          cfg.audio_required = 1;
       else if (strcmp(arg, "--keys") == 0 && i + 1 < argc)

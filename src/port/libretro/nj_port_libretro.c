@@ -57,6 +57,11 @@
 #  include <unistd.h>
 #endif
 
+#if defined(__QNX__)
+#  include <sys/neutrino.h>
+#  include <sys/syspage.h>
+#endif
+
 #if defined(__ANDROID__)
 /* The Android vibrator fallback needs the process JavaVM and the JNI calls
  * that reach ActivityThread; dlfcn resolves JNI_GetCreatedJavaVMs lazily so a
@@ -86,6 +91,22 @@ typedef struct { int adapter, fd[LR_BT_SLOTS]; } lr_bluez;
 #    error "NJ_LIBRETRO_HW requires NJ_ENABLE_GFX_ACCEL=1"
 #  endif
 #  include "nj_libretro_hw.h"
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Diagnostic timing build                                            */
+/*                                                                    */
+/*
+ * NJ_LR_PROFILE_TIMING=1 (CMake) turns this into a profiling core: every two
+ * seconds it logs how retro_run(), the VM thread, the blit and the audio path
+ * spend their wall time, plus the runtime's own counters (bytecodes, paints,
+ * gfx calls, GC runs, heap).  It changes no behaviour - only counters, timers
+ * and log lines - so a profile build can be compared with the normal one.
+ * The same lines are written to <save_dir>/nano_j2me_profile.log because the
+ * BB10 frontend's log channel is not always visible over SSH.
+ */
+#ifndef NJ_LR_PROFILE_TIMING
+#  define NJ_LR_PROFILE_TIMING 0
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -268,6 +289,12 @@ static int lr_thread_equal(lr_thread_id a, lr_thread_id b) { return pthread_equa
 #define LR_SENSORS          3
 #define LR_MAX_VALUES      32
 #define LR_TEXT_INPUT_MAX  512
+/* Physical-resolution mirror output (plan A): 2x logical glyph raster. */
+#define LR_HD_SCALE        2
+
+#ifndef NJ_LR_DEFAULT_LETTERBOX
+#  define NJ_LR_DEFAULT_LETTERBOX "disabled"
+#endif
 
 #define LR_PHASE_STOP 0
 #define LR_PHASE_LOAD 1  /* virtual clock fast-forwards: load must not wait  */
@@ -385,9 +412,12 @@ typedef struct nj_lr {
     unsigned char *font_data; /* pinned for this session, including state loads */
     size_t font_size;
     nj_u4 font_crc;
-    int   button_key[8]; /* nj_key for A, B, X, Y, L, R, Select, Start */
+    int   button_key[12]; /* A, B, X, Y, L, R, Select, Start, L3, R3, L2, R2 */
     char  locale[16];    /* resolved microedition.locale, "en-US" = default */
     int   screen_w, screen_h; /* requested canvas; 0 = the built-in size */
+    int   sleep_realtime;     /* serve sub-frame sleeps in wall time  */
+    int   fastload;           /* 0 off, 1 loading only, 2 always      */
+    int   fastload_active;    /* loading-mode gate until first input  */
 
     /* Property overrides appended to the selected device profile for this
      * session.  The VM borrows the table, so it must outlive the VM. */
@@ -440,10 +470,16 @@ typedef struct nj_lr {
 
     /* ---- video ---- */
     unsigned char *back;   /* runtime paints here                 */
-    unsigned char *front;  /* complete rotated frame, frontend's  */
+    unsigned char *front;  /* complete rotated logical frame       */
     unsigned char *send;   /* snapshot handed to the frontend     */
+    unsigned char *hd_front; /* physical-resolution output frame  */
     int            fb_w, fb_h, fb_stride, bpp;
-    int            out_w, out_h;
+    int            native_w, native_h; /* rotated game output */
+    int            game_x, game_y, game_w, game_h; /* centered region */
+    int            letterbox;          /* square output for Q10 */
+    int            hd_scale;           /* LR_HD_SCALE = physical mirror */
+    int            out_w, out_h;       /* final frontend geometry */
+    int            av_info_sent;       /* geometry announced after load */
     int            fb_format; /* NJ_PIXFMT_* */
     int            lr_pixfmt; /* RETRO_PIXEL_FORMAT_* */
 
@@ -469,6 +505,57 @@ typedef struct nj_lr {
     int         load_ready;           /* construction finished (success or not)  */
     unsigned long long posted;        /* frames produced by the VM       */
     unsigned long long consumed;      /* frames handed to the frontend   */
+
+#if NJ_LR_PROFILE_TIMING
+    /* ---- diagnostic profile (NJ_LR_PROFILE_TIMING) ----
+     * Written by the VM thread and the frontend thread, read once per report.
+     * Torn 64-bit reads on 32-bit ARM can skew one sample; the counters are
+     * monotonic, so the next report is correct again. */
+    uint64_t pf_start_us;      /* profile build start                   */
+    uint64_t pf_last_us;       /* last report                           */
+    uint64_t pf_calls;         /* retro_run() calls                     */
+    uint64_t pf_run_us;        /* wall time inside retro_run()          */
+    uint64_t pf_vm_us;         /* nj_midp_frame() wall time (VM thread) */
+    uint64_t pf_vm_calls;      /* nj_midp_frame() calls                 */
+    uint64_t pf_vm_enter_us;   /* nonzero while one frame is in flight  */
+    uint64_t pf_long_frames;   /* frames that took >= 400 ms            */
+    nj_u8    pf_f_insns;       /* per-frame snapshot for the long log   */
+    nj_u8    pf_f_natives;
+    nj_u8    pf_f_gfx;
+    nj_u8    pf_f_paints;
+    nj_u8    pf_f_gc;
+    uint64_t pf_idle_us;       /* VM thread parked on the virtual clock */
+    uint64_t pf_sleep_calls;   /* port.sleep_ms calls                   */
+    uint64_t pf_sleep_req_ms;  /* total requested sleep milliseconds    */
+    uint64_t pf_sleep_wait_us; /* total wall time those calls waited    */
+    uint64_t pf_sleep_max_us;  /* longest single wait                   */
+    uint64_t pf_sleep_le16;    /* sleeps whose request fits in one tick */
+    uint64_t pf_sleep_gt16;    /* sleeps longer than one frontend tick  */
+    uint64_t pf_idle_calls;
+    uint64_t pf_vclock_prev_us;
+    uint64_t pf_cycles_prev;
+    int      pf_fps_cap;
+    uint64_t pf_blit_us;       /* lr_blit() in display_present          */
+    uint64_t pf_blits;         /* display_present calls                 */
+    uint64_t pf_pcopy_us;      /* lr_present_copy()                     */
+    uint64_t pf_audio_us;      /* audio drain + audio callback          */
+    uint64_t pf_video_us;      /* video callback                        */
+    int      pf_first_posted;  /* logged the first presented frame      */
+    int      pf_fp_tried;
+    FILE    *pf_fp;
+    /* runtime counters at the previous report */
+    int      pf_have_stats;
+    nj_u8    pf_insns;
+    nj_u8    pf_natives;
+    nj_u8    pf_frames;
+    nj_u8    pf_paints;
+    nj_u8    pf_gfx;
+    nj_u8    pf_tris;
+    nj_u8    pf_m3g;
+    nj_u8    pf_gc;
+    nj_u8    pf_live;
+    nj_u8    pf_heap_used;
+#endif
 
     /* ---- input ---- */
     nj_event events[LR_EVENT_QUEUE];
@@ -873,6 +960,7 @@ static struct retro_keyboard_callback lr_keyboard_callback_instance;
 static nj_u4 lr_port_millis(void *ud);
 static int   lr_display_init(void *ud, int *w, int *h, int *stride, void **px);
 static void  lr_display_present(void *ud, int x, int y, int w, int h);
+static void  lr_display_hd(void *ud, const nj_surface *frame);
 static int   lr_input_poll(void *ud, nj_event *ev);
 static int   lr_input_push(void *ud, const nj_event *ev);
 static void  lr_port_log(void *ud, int level, const char *msg);
@@ -908,6 +996,284 @@ static void lr_log(nj_lr *s, enum retro_log_level level, const char *fmt, ...)
     }
 }
 
+#if NJ_LR_PROFILE_TIMING
+/*
+ * Write one diagnostic line to the frontend log and to the profile file in the
+ * save directory.  The file is opened lazily because save_dir is only known
+ * after lr_load_game().
+ */
+static void lr_prof_line(nj_lr *s, const char *buf)
+{
+    lr_log(s, RETRO_LOG_INFO, "%s", buf);
+
+    if (!s->pf_fp_tried) {
+        s->pf_fp_tried = 1;
+        if (s->save_dir[0]) {
+            char path[1200];
+            snprintf(path, sizeof path, "%s/nano_j2me_profile.log",
+                     s->save_dir);
+            s->pf_fp = fopen(path, "a");
+        }
+    }
+    if (s->pf_fp) {
+        fputs(buf, s->pf_fp);
+        fflush(s->pf_fp);
+    }
+}
+
+/* Milliseconds of wall time since the load began. */
+static unsigned long long lr_prof_load_ms(nj_lr *s)
+{
+    if (s->pf_start_us == 0) return 0;
+    return (unsigned long long)((lr_real_us() - s->pf_start_us) / 1000ull);
+}
+
+/*
+ * Diagnostic only: capture the Java frames of the thread that is running when
+ * this is called.  Used to see which method calls Thread.sleep() or which loop
+ * is between two presented frames.  The VM is cooperative, so this is only
+ * called from the VM thread (unit of the port's sleep callback or the frame
+ * pump), where reading the frames is safe.
+ */
+typedef struct lr_prof_stack {
+    char line[2][240];
+    int  n;
+    int  in_current;
+} lr_prof_stack;
+
+static void lr_prof_stack_sink(void *ud, const char *line)
+{
+    lr_prof_stack *st = (lr_prof_stack *)ud;
+
+    if (!line) return;
+    if (strncmp(line, "where:   ", 9) == 0) {
+        if (!st->in_current) return;
+        if (st->n < 2) {
+            snprintf(st->line[st->n], sizeof st->line[0], "%s", line + 9);
+        }
+        st->n++;
+        return;
+    }
+    st->in_current = strstr(line, "(current)") != NULL;
+}
+
+static void lr_prof_log_top(nj_lr *s, const char *tag)
+{
+    lr_prof_stack st;
+    char buf[560];
+
+    if (!s->vm) return;
+    memset(&st, 0, sizeof st);
+    nj_vm_describe_threads(s->vm, lr_prof_stack_sink, &st);
+    if (st.n == 0) return;
+    snprintf(buf, sizeof buf, "prof %s t=%llums: %s%s%s\n",
+             tag, lr_prof_load_ms(s),
+             st.line[0],
+             st.n > 1 ? "  <-  " : "",
+             st.n > 1 ? st.line[1] : "");
+    lr_prof_line(s, buf);
+}
+
+/* A state load can move the runtime counters backwards; never underflow. */
+#define LR_PROF_DELTA(now, prev) \
+    ((now) >= (prev) ? (unsigned long long)((now) - (prev)) : 0ull)
+
+/*
+ * Called by the VM thread when one nj_midp_frame() returns.  Frames that take
+ * long are logged individually: a multi-second frame is what a loading screen
+ * looks like from the outside, and the deltas say whether that frame was
+ * bytecodes, natives (decode/class loading), drawing or GC.
+ */
+static void lr_prof_frame_start(nj_lr *s)
+{
+    nj_vm_stats st;
+
+    if ((s->pf_vm_calls & 15u) == 0u) lr_prof_log_top(s, "top");
+    s->pf_vm_enter_us = lr_real_us();
+    memset(&st, 0, sizeof st);
+    if (s->vm) nj_vm_get_stats(s->vm, &st);
+    s->pf_f_insns   = st.insns;
+    s->pf_f_natives = st.native_calls;
+    s->pf_f_gfx     = st.gfx_calls;
+    s->pf_f_paints  = st.paints;
+    s->pf_f_gc      = st.gc_count;
+}
+
+static void lr_prof_frame_done(nj_lr *s)
+{
+    uint64_t now = lr_real_us();
+    uint64_t usec = s->pf_vm_enter_us ? now - s->pf_vm_enter_us : 0;
+
+    s->pf_vm_us += usec;
+    s->pf_vm_calls++;
+    s->pf_vm_enter_us = 0;
+    if (usec >= 400000ull) {
+        nj_vm_stats st;
+        char buf[320];
+        s->pf_long_frames++;
+        memset(&st, 0, sizeof st);
+        if (s->vm) nj_vm_get_stats(s->vm, &st);
+        snprintf(buf, sizeof buf,
+                 "prof frame: %.0fms at %llums | insns +%llu natives +%llu "
+                 "gfx +%llu paints +%llu gc +%u | heap %lluK live %u\n",
+                 (double)usec / 1000.0, lr_prof_load_ms(s),
+                 LR_PROF_DELTA(st.insns, s->pf_f_insns),
+                 LR_PROF_DELTA(st.native_calls, s->pf_f_natives),
+                 LR_PROF_DELTA(st.gfx_calls, s->pf_f_gfx),
+                 LR_PROF_DELTA(st.paints, s->pf_f_paints),
+                 (unsigned)LR_PROF_DELTA(st.gc_count, s->pf_f_gc),
+                 (unsigned long long)(st.heap_used / 1024u),
+                 (unsigned)st.live_objects);
+        lr_prof_line(s, buf);
+    }
+}
+
+static void lr_prof_report(nj_lr *s)
+{
+    uint64_t now = lr_real_us();
+    uint64_t prev_ms = s->pf_last_us;
+    uint64_t dt = now - s->pf_last_us;
+    uint64_t vm_us;
+    nj_vm_stats st;
+    char buf[640];
+    double dt_s;
+    unsigned long long dis = 0, dnat = 0, dfr = 0, dpa = 0, dgfx = 0;
+    unsigned long long dgc = 0;
+
+    if (dt < 2000000ull) return;         /* every two seconds */
+    if (s->phase == LR_PHASE_STOP) return;
+    s->pf_last_us = now;
+    dt_s = (double)dt / 1000000.0;
+
+    memset(&st, 0, sizeof st);
+    if (s->vm) nj_vm_get_stats(s->vm, &st);
+    if (s->pf_have_stats) {
+        dis  = LR_PROF_DELTA(st.insns,        s->pf_insns);
+        dnat = LR_PROF_DELTA(st.native_calls, s->pf_natives);
+        dfr  = LR_PROF_DELTA(st.frames,       s->pf_frames);
+        dpa  = LR_PROF_DELTA(st.paints,       s->pf_paints);
+        dgfx = LR_PROF_DELTA(st.gfx_calls,    s->pf_gfx);
+        dgc  = LR_PROF_DELTA(st.gc_count,     s->pf_gc);
+    }
+    s->pf_have_stats = 1;
+    s->pf_insns   = st.insns;
+    s->pf_natives = st.native_calls;
+    s->pf_frames  = st.frames;
+    s->pf_paints  = st.paints;
+    s->pf_gfx     = st.gfx_calls;
+    s->pf_tris    = st.tris;
+    s->pf_m3g     = st.m3g_renders;
+    s->pf_gc      = st.gc_count;
+    s->pf_live    = st.live_objects;
+    s->pf_heap_used = st.heap_used;
+
+    /* Include a frame that is still running: one nj_midp_frame() can take
+     * seconds while it loads a screen, and then the interval would otherwise
+     * claim the VM did nothing. */
+    vm_us = s->pf_vm_us;
+    if (s->pf_vm_enter_us) {
+        uint64_t from = s->pf_vm_enter_us > prev_ms ? s->pf_vm_enter_us
+                                                    : prev_ms;
+        if (now > from) vm_us += now - from;
+    }
+
+    snprintf(buf, sizeof buf,
+             "prof t=%llums phase=%s dt=%.0fms | run %.1fms/call %.0f/s"
+             " | vm %.1fms/frame %.1f fps busy %.0f%% idle %.0f%%%s"
+             " | blit %.2fms x%.0f present %.2fms x%.0f"
+             " | video %.1fms/s audio %.1fms/s"
+             " | insns %.1fM/s natives %.0f/s gfx %.0f/s paints %.0f/s"
+             " frames %.1f/s gc %.1f/s"
+             " | heap %lluK/%lluK peak %lluK live %u\n",
+             lr_prof_load_ms(s),
+             s->phase == LR_PHASE_LOAD ? "LOAD" :
+             (s->phase == LR_PHASE_RUN ? "RUN" : "other"),
+             (double)dt / 1000.0,
+             s->pf_calls ? (double)s->pf_run_us / 1000.0 / (double)s->pf_calls
+                         : 0.0,
+             dt_s > 0.0 ? (double)s->pf_calls / dt_s : 0.0,
+             s->pf_vm_calls ? (double)vm_us / 1000.0 /
+                              (double)s->pf_vm_calls : 0.0,
+             dt_s > 0.0 ? (double)s->pf_vm_calls / dt_s : 0.0,
+             dt_s > 0.0 ? 100.0 * (double)(dt - s->pf_idle_us) /
+                          (double)dt : 0.0,
+             dt_s > 0.0 ? 100.0 * (double)s->pf_idle_us / (double)dt : 0.0,
+             s->pf_vm_enter_us ? " inflight" : "",
+             s->pf_blits ? (double)s->pf_blit_us / 1000.0 /
+                           (double)s->pf_blits : 0.0,
+             dt_s > 0.0 ? (double)s->pf_blits / dt_s : 0.0,
+             s->pf_blits ? (double)s->pf_pcopy_us / 1000.0 /
+                           (double)s->pf_blits : 0.0,
+             dt_s > 0.0 ? (double)s->pf_blits / dt_s : 0.0,
+             dt_s > 0.0 ? (double)s->pf_video_us / 1000.0 / dt_s : 0.0,
+             dt_s > 0.0 ? (double)s->pf_audio_us / 1000.0 / dt_s : 0.0,
+             dt_s > 0.0 ? (double)dis / 1000000.0 / dt_s : 0.0,
+             dt_s > 0.0 ? (double)dnat / dt_s : 0.0,
+             dt_s > 0.0 ? (double)dgfx / dt_s : 0.0,
+             dt_s > 0.0 ? (double)dpa / dt_s : 0.0,
+             dt_s > 0.0 ? (double)dfr / dt_s : 0.0,
+             dt_s > 0.0 ? (double)dgc / dt_s : 0.0,
+             (unsigned long long)(st.heap_used / 1024u),
+             (unsigned long long)(st.heap_size / 1024u),
+             (unsigned long long)(st.heap_peak / 1024u),
+             (unsigned)st.live_objects);
+    lr_prof_line(s, buf);
+
+    /* Second line: clock pace and what the VM thread waits on.  A short
+     * Thread.sleep() costing a whole 60 Hz tick shows up as wait >> req. */
+    {
+        uint64_t dv = s->vclock_us >= s->pf_vclock_prev_us
+                      ? s->vclock_us - s->pf_vclock_prev_us : 0;
+        char buf2[360];
+        snprintf(buf2, sizeof buf2,
+                 "prof clock t=%llums cap=%d fl=%d vclock=%llums %.2fx real"
+                 " | sleep %.0f/s req %.1fms wait %.1fms max %.0fms"
+                 " (le16 %.0f/s gt16 %.0f/s) | idle %.0f/s\n",
+                 lr_prof_load_ms(s), s->pf_fps_cap, s->fastload,
+                 (unsigned long long)(s->vclock_us / 1000ull),
+                 dt ? (double)dv / (double)dt : 0.0,
+                 dt_s > 0.0 ? (double)s->pf_sleep_calls / dt_s : 0.0,
+                 s->pf_sleep_calls ? (double)s->pf_sleep_req_ms /
+                                     (double)s->pf_sleep_calls : 0.0,
+                 s->pf_sleep_calls ? (double)s->pf_sleep_wait_us / 1000.0 /
+                                     (double)s->pf_sleep_calls : 0.0,
+                 (double)s->pf_sleep_max_us / 1000.0,
+                 dt_s > 0.0 ? (double)s->pf_sleep_le16 / dt_s : 0.0,
+                 dt_s > 0.0 ? (double)s->pf_sleep_gt16 / dt_s : 0.0,
+                 dt_s > 0.0 ? (double)s->pf_idle_calls / dt_s : 0.0);
+        lr_prof_line(s, buf2);
+        s->pf_vclock_prev_us = s->vclock_us;
+    }
+#if defined(__QNX__)
+    {
+        uint64_t cyc = ClockCycles();
+        uint64_t dcyc = s->pf_cycles_prev ? cyc - s->pf_cycles_prev : 0;
+        char buf3[200];
+        snprintf(buf3, sizeof buf3,
+                 "prof cpu t=%llums ClockCycles=%.0fM/s (syspage %lluM)\n",
+                 lr_prof_load_ms(s),
+                 dt ? (double)dcyc / (double)dt : 0.0,
+                 (unsigned long long)(SYSPAGE_ENTRY(qtime)->cycles_per_sec / 1000000u));
+        lr_prof_line(s, buf3);
+        s->pf_cycles_prev = cyc;
+    }
+#endif
+
+    /* The deltas above are what matter; reset the interval accumulators. */
+    s->pf_calls = s->pf_run_us = 0;
+    s->pf_vm_calls = s->pf_vm_us = 0;
+    s->pf_idle_us = 0;
+    s->pf_sleep_calls = s->pf_sleep_req_ms = 0;
+    s->pf_sleep_wait_us = s->pf_sleep_max_us = 0;
+    s->pf_sleep_le16 = s->pf_sleep_gt16 = 0;
+    s->pf_idle_calls = 0;
+    s->pf_blits = s->pf_blit_us = 0;
+    s->pf_pcopy_us = 0;
+    s->pf_video_us = 0;
+    s->pf_audio_us = 0;
+}
+#endif
+
 static const char *lr_basename(const char *path)
 {
     const char *slash = path ? strrchr(path, '/') : NULL;
@@ -918,20 +1284,92 @@ static const char *lr_basename(const char *path)
     return slash ? slash + 1 : (path ? path : "");
 }
 
+/* Save-directory stems (utilities) ---------------------------------- */
+
+/* RetroArch 1.3.6 passes content paths as raw bytes.  On QNX the file system
+ * stores bytes as well, so fopen() works for both UTF-8 and GBK names, but a
+ * derived save directory must stay filesystem-safe and unique per game.
+ * Valid UTF-8 is preserved (Chinese save trees keep readable names); invalid
+ * UTF-8 is treated as a legacy GBK name and mapped to a stable ASCII id
+ * because this core has no GBK conversion table. */
+static int lr_utf8_seq_len(const unsigned char *s)
+{
+    unsigned char c = s[0];
+    int n;
+    int i;
+
+    if (c < 0x80) return 1;
+    if (c >= 0xc2 && c <= 0xdf) n = 2;
+    else if (c >= 0xe0 && c <= 0xef) n = 3;
+    else if (c >= 0xf0 && c <= 0xf4) n = 4;
+    else return 0;
+
+    for (i = 1; i < n; i++) {
+        if (!s[i]) return 0;
+        if ((s[i] & 0xc0) != 0x80) return 0;
+    }
+    /* Reject overlongs and surrogates. */
+    if (n == 3) {
+        if (c == 0xe0 && s[1] < 0xa0) return 0;
+        if (c == 0xed && s[1] >= 0xa0) return 0;
+    } else if (n == 4) {
+        if (c == 0xf0 && s[1] < 0x90) return 0;
+        if (c == 0xf4 && s[1] >= 0x90) return 0;
+    }
+    return n;
+}
+
+static int lr_utf8_valid(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int n = lr_utf8_seq_len(p);
+        if (n == 0) return 0;
+        p += n;
+    }
+    return 1;
+}
+
+static unsigned lr_name_hash(const char *s)
+{
+    unsigned h = 2166136261u; /* FNV-1a 32-bit */
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static void lr_stem_from_path(nj_lr *s, const char *path)
 {
     const char *base = lr_basename(path);
     size_t n = 0;
-    size_t i;
+    size_t i = 0;
 
-    for (i = 0; base[i] && base[i] != '.'; i++) {
+    if (!lr_utf8_valid(base)) {
+        snprintf(s->stem, sizeof s->stem, "gbk_%08x", lr_name_hash(base));
+        return;
+    }
+
+    while (base[i] && base[i] != '.') {
         unsigned char c = (unsigned char)base[i];
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.') {
-            if (n + 1 < sizeof s->stem) s->stem[n++] = (char)c;
-        } else if (n > 0 && n + 1 < sizeof s->stem && s->stem[n - 1] != '_') {
-            s->stem[n++] = '_';
+        if (c < 0x80) {
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.') {
+                if (n + 1 < sizeof s->stem) s->stem[n++] = (char)c;
+            } else if (n > 0 && n + 1 < sizeof s->stem && s->stem[n - 1] != '_') {
+                s->stem[n++] = '_';
+            }
+            i += 1;
+        } else {
+            int len = lr_utf8_seq_len((const unsigned char *)base + i);
+            if (len <= 0) break;
+            if (n + (size_t)len < sizeof s->stem) {
+                memcpy(s->stem + n, base + i, (size_t)len);
+                n += (size_t)len;
+            }
+            i += (size_t)len;
         }
     }
     while (n > 0 && s->stem[n - 1] == '_') n--;
@@ -1026,6 +1464,19 @@ static const lr_opt_value lr_fps_values[] = {
     { "30",  "30 fps (J2ME ceiling)"       },
     { "60",  "60 fps (modern)"             },
     { "0",   "Unlimited"                   },
+    { NULL, NULL }
+};
+
+static const lr_opt_value lr_fastload_values[] = {
+    { "loading",  "Short sleeps become 1 ms until the first input" },
+    { "always",   "Short sleeps stay at 1 ms for the whole session" },
+    { "disabled", "Use the requested sleep from the start"          },
+    { NULL, NULL }
+};
+
+static const lr_opt_value lr_sleep_values[] = {
+    { "realtime", "Real time (a short sleep is not rounded up)" },
+    { "frame",    "One frontend frame per sleep"                },
     { NULL, NULL }
 };
 
@@ -1177,12 +1628,16 @@ static const char *const lr_button_key[] = {
     "nano_j2me_btn_l",
     "nano_j2me_btn_r",
     "nano_j2me_btn_select",
-    "nano_j2me_btn_start"
+    "nano_j2me_btn_start",
+    "nano_j2me_btn_l3",
+    "nano_j2me_btn_r3",
+    "nano_j2me_btn_l2",
+    "nano_j2me_btn_r2"
 };
 
 static const char *const lr_button_default[] = {
-    "FIRE", "SOFT_RIGHT", "SOFT_LEFT", "CLEAR",
-    "GAME_A", "GAME_B", "0", "5"
+    "5", "SOFT_RIGHT", "SOFT_LEFT", "STAR",
+    "9", "3", "0", "5", "0", "POUND", "1", "7"
 };
 
 static const unsigned lr_button_id[] = {
@@ -1193,7 +1648,11 @@ static const unsigned lr_button_id[] = {
     RETRO_DEVICE_ID_JOYPAD_L,
     RETRO_DEVICE_ID_JOYPAD_R,
     RETRO_DEVICE_ID_JOYPAD_SELECT,
-    RETRO_DEVICE_ID_JOYPAD_START
+    RETRO_DEVICE_ID_JOYPAD_START,
+    RETRO_DEVICE_ID_JOYPAD_L3,
+    RETRO_DEVICE_ID_JOYPAD_R3,
+    RETRO_DEVICE_ID_JOYPAD_L2,
+    RETRO_DEVICE_ID_JOYPAD_R2
 };
 
 static const struct retro_input_descriptor lr_input_descriptors[] = {
@@ -1209,6 +1668,10 @@ static const struct retro_input_descriptor lr_input_descriptors[] = {
     { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,      "Button R (Game B)"  },
     { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Button Select"      },
     { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Button Start"       },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2,     "Button L2 (Key 1)"  },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2,     "Button R2 (Key 3)"  },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3,     "Button L3 (Skill 7)" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3,     "Button R3 (Skill 9)" },
     { 0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X,    "Pointer X"     },
     { 0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y,    "Pointer Y"     },
     { 0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED, "Pointer press" },
@@ -1263,7 +1726,23 @@ static const lr_option_meta lr_options[] = {
       "run as fast as it can, which makes frame-paced games play too fast. "
       "Titles that pace themselves with Thread.sleep() are not slowed below "
       "their own rate by a cap at or above it.",
-      "system", "30", lr_fps_values },
+      "system", "60", lr_fps_values },
+    { "nano_j2me_sleep", "Short sleep handling",
+      "How Thread.sleep() shorter than one 60 Hz frontend frame is served. "
+      "Frame rounds every sleep up to the next retro_run() tick (16.7 ms), "
+      "which is what the original port did and which can slow a title that "
+      "polls with sleep(1..16) to a third of its intended speed. Realtime "
+      "sleeps the requested wall time and lets the next retro_run() add the "
+      "elapsed time to the virtual clock. Long sleeps, the frame rate limit, "
+      "pause and fast-forward are unaffected.",
+      "system", "realtime", lr_sleep_values },
+    { "nano_j2me_fastload", "Fast loading",
+      "Serve short Thread.sleep() calls in 1 ms instead of the requested few "
+      "milliseconds. Loading compresses them until the first input, which is "
+      "what a loader polling with sleep(5) needs; always keeps doing it, "
+      "which also shortens in-game streaming stalls but changes the timing "
+      "of a title that paces itself with sleep. Long sleeps are unaffected.",
+      "system", "always", lr_fastload_values },
     { "nano_j2me_deterministic", "Deterministic timing (restart required)",
       "Fix the virtual clock to exactly one 60 Hz step per frame instead of "
       "following real time. Two runs with the same input then advance the "
@@ -1276,6 +1755,11 @@ static const lr_option_meta lr_options[] = {
       "Auto tries nano_j2me/font.ttf or font.ttc in the frontend system directory, "
       "then common OS fonts. Unsupported/missing fonts use built-in bitmaps.",
       "system", "auto", lr_font_values },
+    { "nano_j2me_letterbox", "Square-screen letterbox",
+      "Present the 3:4 MIDlet canvas inside a square output with black side "
+      "bars. Enabled by default on QNX/BB10 so a 720x720 Q10 panel does not "
+      "stretch the picture. Reload content after changing it.",
+      "system", NJ_LR_DEFAULT_LETTERBOX, lr_switch_values },
     { "nano_j2me_sound", "Audio output",
       "Sample and tone audio from the MIDlet.", "audio", "enabled",
       lr_switch_values },
@@ -1298,14 +1782,18 @@ static const lr_option_meta lr_options[] = {
     { "nano_j2me_pointer", "Touchscreen pointer",
       "Map the frontend's pointer to the MIDlet's canvas.", "input", "enabled",
       lr_switch_values },
-    { "nano_j2me_btn_a", "Button A", "J2ME key for the A button.", "input", "FIRE", lr_key_values },
+    { "nano_j2me_btn_a", "Button A", "J2ME key for the A button.", "input", "5", lr_key_values },
     { "nano_j2me_btn_b", "Button B", "J2ME key for the B button.", "input", "SOFT_RIGHT", lr_key_values },
     { "nano_j2me_btn_x", "Button X", "J2ME key for the X button.", "input", "SOFT_LEFT", lr_key_values },
-    { "nano_j2me_btn_y", "Button Y", "J2ME key for the Y button.", "input", "CLEAR", lr_key_values },
-    { "nano_j2me_btn_l", "Button L", "J2ME key for the L button.", "input", "GAME_A", lr_key_values },
-    { "nano_j2me_btn_r", "Button R", "J2ME key for the R button.", "input", "GAME_B", lr_key_values },
+    { "nano_j2me_btn_y", "Button Y", "J2ME key for the Y button.", "input", "STAR", lr_key_values },
+    { "nano_j2me_btn_l", "Button L", "J2ME key for the L button.", "input", "9", lr_key_values },
+    { "nano_j2me_btn_r", "Button R", "J2ME key for the R button.", "input", "3", lr_key_values },
     { "nano_j2me_btn_select", "Button Select", "J2ME key for the Select button.", "input", "0", lr_key_values },
-    { "nano_j2me_btn_start", "Button Start", "J2ME key for the Start button.", "input", "5", lr_key_values }
+    { "nano_j2me_btn_start", "Button Start", "J2ME key for the Start button.", "input", "5", lr_key_values },
+    { "nano_j2me_btn_l3", "Button L3", "J2ME key for the L3 button.", "input", "0", lr_key_values },
+    { "nano_j2me_btn_r3", "Button R3", "J2ME key for the R3 button.", "input", "POUND", lr_key_values },
+    { "nano_j2me_btn_l2", "Button L2", "J2ME key for the L2 button.", "input", "1", lr_key_values },
+    { "nano_j2me_btn_r2", "Button R2", "J2ME key for the R2 button.", "input", "7", lr_key_values }
 };
 
 #define LR_OPTION_COUNT (sizeof lr_options / sizeof lr_options[0])
@@ -1592,11 +2080,23 @@ static void lr_read_config(nj_lr *s)
     v = lr_option(s, "nano_j2me_font", "auto");
     s->font_mode = strcmp(v, "builtin") == 0 ? 2 :
                    (strcmp(v, "system") == 0 ? 1 : 0);
+    s->letterbox = strcmp(lr_option(s, "nano_j2me_letterbox",
+                                    NJ_LR_DEFAULT_LETTERBOX), "enabled") == 0;
+    s->hd_scale = LR_HD_SCALE;
     s->sound = strcmp(lr_option(s, "nano_j2me_sound", "enabled"), "disabled") != 0;
     s->pointer = strcmp(lr_option(s, "nano_j2me_pointer", "enabled"),
                         "disabled") != 0;
+    s->sleep_realtime =
+        strcmp(lr_option(s, "nano_j2me_sleep", "realtime"), "frame") != 0;
+    v = lr_option(s, "nano_j2me_fastload", "always");
+    s->fastload = strcmp(v, "always") == 0 ? 2 :
+                  (strcmp(v, "disabled") == 0 ? 0 : 1);
+#ifdef NJ_LR_TEST_FASTLOAD
+    s->fastload = NJ_LR_TEST_FASTLOAD;
+#endif
+    s->fastload_active = s->fastload != 0;
 
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < (int)(sizeof(lr_button_id) / sizeof(lr_button_id[0])); i++) {
         s->button_key[i] = lr_key_from_name(
             lr_option(s, lr_button_key[i], lr_button_default[i]));
     }
@@ -1625,9 +2125,12 @@ static int lr_try_font(nj_lr *s, const char *path)
 static void lr_load_font(nj_lr *s)
 {
     const char *dir = NULL;
+    const char *assets = NULL;
     char path[LR_PATH_MAX];
     size_t i;
-    static const char *const filenames[] = { "font.ttf", "font.ttc" };
+    static const char *const filenames[] = {
+        "font.ttf", "font.ttc", "FZPingXYSJW.TTF"
+    };
 #if defined(_WIN32)
     static const char *const os_fonts[] = {
         "Fonts/msyh.ttc", "Fonts/simsun.ttc", "Fonts/segoeui.ttf"
@@ -1664,7 +2167,31 @@ static void lr_load_font(nj_lr *s)
             int n = snprintf(path, sizeof path, "%s/nano_j2me/%s", dir, filenames[i]);
             if (n > 0 && (size_t)n < sizeof path && lr_try_font(s, path)) return;
         }
+        /* RetroArch 1.3.6 stores the BB10 Chinese font in data/assets/fonts
+         * while the system directory is usually a separate writable path. */
+        for (i = 0; i < sizeof filenames / sizeof filenames[0]; i++) {
+            int n = snprintf(path, sizeof path, "%s/%s", dir, filenames[i]);
+            if (n > 0 && (size_t)n < sizeof path && lr_try_font(s, path)) return;
+            n = snprintf(path, sizeof path, "%s/assets/fonts/%s", dir, filenames[i]);
+            if (n > 0 && (size_t)n < sizeof path && lr_try_font(s, path)) return;
+        }
     }
+#ifdef RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY
+    if (s->environ_cb &&
+        s->environ_cb(RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY, &assets) &&
+        assets && assets[0]) {
+        static const char *const asset_paths[] = {
+            "%s/fonts/FZPingXYSJW.TTF",
+            "%s/FZPingXYSJW.TTF",
+            "%s/fonts/font.ttf",
+            "%s/font.ttf"
+        };
+        for (i = 0; i < sizeof asset_paths / sizeof asset_paths[0]; i++) {
+            int n = snprintf(path, sizeof path, asset_paths[i], assets);
+            if (n > 0 && (size_t)n < sizeof path && lr_try_font(s, path)) return;
+        }
+    }
+#endif
     if (s->font_mode == 0) {
         for (i = 0; i < sizeof os_fonts / sizeof os_fonts[0]; i++) {
 #if defined(_WIN32)
@@ -1736,23 +2263,153 @@ static int lr_video_init(nj_lr *s)
     s->fb_h = s->screen_h > 0 ? s->screen_h :
               (NJ_SCREEN_HEIGHT > 0 ? NJ_SCREEN_HEIGHT : 320);
     s->fb_stride = s->fb_w * s->bpp;
-    if (s->rotation == 90 || s->rotation == 270) {
-        s->out_w = s->fb_h;
-        s->out_h = s->fb_w;
-    } else {
-        s->out_w = s->fb_w;
-        s->out_h = s->fb_h;
+    s->native_w = (s->rotation == 90 || s->rotation == 270) ?
+                  s->fb_h : s->fb_w;
+    s->native_h = (s->rotation == 90 || s->rotation == 270) ?
+                  s->fb_w : s->fb_h;
+
+    {
+        int k = s->hd_scale > 1 ? s->hd_scale : 1;
+        if (s->letterbox) {
+            int side = s->native_w > s->native_h ? s->native_w : s->native_h;
+            s->out_w = side * k;
+            s->out_h = side * k;
+            s->game_w = s->native_w;
+            s->game_h = s->native_h;
+            s->game_x = (side - s->native_w) / 2;
+            s->game_y = (side - s->native_h) / 2;
+        } else {
+            s->out_w = s->native_w * k;
+            s->out_h = s->native_h * k;
+            s->game_w = s->native_w;
+            s->game_h = s->native_h;
+            s->game_x = 0;
+            s->game_y = 0;
+        }
     }
 
     output_size = (size_t)s->fb_w * (size_t)s->fb_h * pixel_size;
     s->back  = (unsigned char *)calloc(1, output_size);
     s->front = (unsigned char *)calloc(1, output_size);
-    s->send  = (unsigned char *)calloc(1, output_size);
-    if (!s->back || !s->front || !s->send) {
+    s->send  = (unsigned char *)calloc(1, (size_t)s->out_w *
+                                      (size_t)s->out_h * pixel_size);
+    if (s->hd_scale > 1)
+        s->hd_front = (unsigned char *)calloc(1, (size_t)s->out_w *
+                                            (size_t)s->out_h * pixel_size);
+    if (!s->back || !s->front || !s->send ||
+        (s->hd_scale > 1 && !s->hd_front)) {
         lr_log(s, RETRO_LOG_ERROR, "cannot allocate the framebuffer");
         return 0;
     }
     return 1;
+}
+
+/* ARGB8888 -> RGB565 (truncation, same arithmetic as nj_565_row_from_argb). */
+static inline nj_u2 lr_argb_to_565(nj_u4 c)
+{
+    return (nj_u2)((((c >> 19) & 0x1Fu) << 11) |
+                   (((c >> 10) & 0x3Fu) << 5) |
+                   ((c >> 3) & 0x1Fu));
+}
+
+/* Convert a row of ARGB8888 pixels to tightly packed RGB565.  The caller
+ * guarantees 4-byte aligned source and 2-byte aligned destination rows; the
+ * row loop keeps all stores direct instead of calling a per-pixel helper. */
+static void lr_565_row_from_argb(nj_u2 *dp, const nj_u4 *sp, int n)
+{
+    int t = 0;
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    for (; t + 1 < n; t += 2) {
+        nj_u8 pair = (nj_u8)sp[t] | ((nj_u8)sp[t + 1] << 32);
+        nj_u8 v = ((pair >> 8) & 0x0000F8000000F800ull) |
+                  ((pair >> 5) & 0x000007E0000007E0ull) |
+                  ((pair >> 3) & 0x0000001F0000001Full);
+        dp[t] = (nj_u2)(v & 0xFFFFu);
+        dp[t + 1] = (nj_u2)((v >> 32) & 0xFFFFu);
+    }
+#endif
+    for (; t < n; ++t)
+        dp[t] = lr_argb_to_565(sp[t]);
+}
+
+/* Rebuild hd_front from the logical back buffer: 2x nearest expansion with
+ * the same rotation and letterbox geometry as lr_display_hd().  Used by the
+ * display_present fallback and by save-state restore.  Caller holds lock. */
+static void lr_hd_from_logical_locked(nj_lr *s)
+{
+    int k = s->hd_scale;
+    int W = s->fb_w, H = s->fb_h;
+    int gx = s->game_x * k, gy = s->game_y * k;
+    size_t bpp = (size_t)s->bpp;
+    size_t out_row = (size_t)s->out_w * bpp;
+    int x, y;
+
+    if (!s->hd_front || !s->back) return;
+    memset(s->hd_front, 0, out_row * (size_t)s->out_h);
+
+    if (s->rotation == 0) {
+        for (y = 0; y < H; ++y) {
+            const unsigned char *src = s->back +
+                (size_t)y * (size_t)s->fb_stride;
+            unsigned char *dst = s->hd_front +
+                (size_t)(gy + y * k) * out_row + (size_t)gx * bpp;
+            int j;
+            if (bpp == 2) {
+                const nj_u2 *s16 = (const nj_u2 *)src;
+                nj_u2 *d16 = (nj_u2 *)dst;
+                for (x = 0; x < W; ++x) {
+                    nj_u2 v = s16[x];
+                    d16[(size_t)x * 2u] = v;
+                    d16[(size_t)x * 2u + 1u] = v;
+                }
+            } else {
+                const nj_u4 *s32 = (const nj_u4 *)src;
+                nj_u4 *d32 = (nj_u4 *)dst;
+                for (x = 0; x < W; ++x) {
+                    nj_u4 v = s32[x];
+                    d32[(size_t)x * 2u] = v;
+                    d32[(size_t)x * 2u + 1u] = v;
+                }
+            }
+            for (j = 1; j < k; ++j)
+                memcpy(dst + (size_t)j * out_row, dst,
+                       (size_t)(W * k) * bpp);
+        }
+        return;
+    }
+
+    for (y = 0; y < H; ++y) {
+        for (x = 0; x < W; ++x) {
+            int dx, dy, i, j;
+            switch (s->rotation) {
+            case 90:  dx = H - 1 - y; dy = x; break;
+            case 180: dx = W - 1 - x; dy = H - 1 - y; break;
+            default:  dx = y; dy = W - 1 - x; break;
+            }
+            if (bpp == 2) {
+                const nj_u2 *s16 = (const nj_u2 *)(s->back +
+                    (size_t)y * (size_t)s->fb_stride);
+                nj_u2 v = s16[x];
+                for (j = 0; j < k; ++j) {
+                    nj_u2 *d = (nj_u2 *)(s->hd_front +
+                        (size_t)(gy + dy * k + j) * out_row +
+                        ((size_t)gx + (size_t)dx * (size_t)k) * bpp);
+                    for (i = 0; i < k; ++i) d[i] = v;
+                }
+            } else {
+                const nj_u4 *s32 = (const nj_u4 *)(s->back +
+                    (size_t)y * (size_t)s->fb_stride);
+                nj_u4 v = s32[x];
+                for (j = 0; j < k; ++j) {
+                    nj_u4 *d = (nj_u4 *)(s->hd_front +
+                        (size_t)(gy + dy * k + j) * out_row +
+                        ((size_t)gx + (size_t)dx * (size_t)k) * bpp);
+                    for (i = 0; i < k; ++i) d[i] = v;
+                }
+            }
+        }
+    }
 }
 
 static void lr_copy_pixel(unsigned char *dst, const unsigned char *src, int bpp)
@@ -1782,7 +2439,7 @@ static void lr_blit(nj_lr *s, int x, int y, int w, int h)
     unsigned char *dst = s->front;
     int bpp = s->bpp;
     int W = s->fb_w, H = s->fb_h;
-    int OW = s->out_w, OH = s->out_h;
+    int OW = s->native_w, OH = s->native_h;
     int row;
     int col;
 
@@ -1826,6 +2483,30 @@ static void lr_blit(nj_lr *s, int x, int y, int w, int h)
     }
 }
 
+/* Copy the finished game frame into the frontend-facing buffer.  In
+ * letterbox mode the native 3:4 frame is centered in a square buffer; the
+ * frontend then scales a square to the square Q10 panel without stretching. */
+static void lr_present_copy(nj_lr *s)
+{
+    int row;
+    size_t bpp = (size_t)s->bpp;
+    size_t native_row = (size_t)s->native_w * bpp;
+
+    if (!s->front || !s->send) return;
+    if (!s->letterbox) {
+        memcpy(s->send, s->front,
+               (size_t)s->fb_w * (size_t)s->fb_h * bpp);
+        return;
+    }
+    memset(s->send, 0, (size_t)s->out_w * (size_t)s->out_h * bpp);
+    for (row = 0; row < s->native_h; row++) {
+        memcpy(s->send + (size_t)(s->game_y + row) * (size_t)s->out_w * bpp +
+                        (size_t)s->game_x * bpp,
+               s->front + (size_t)row * native_row,
+               native_row);
+    }
+}
+
 /* Map a libretro pointer sample (int16, full range across the output) to
  * canvas pixels, undoing the presentation rotation. */
 static void lr_pointer_map(nj_lr *s, int px, int py, int *lx, int *ly)
@@ -1838,12 +2519,21 @@ static void lr_pointer_map(nj_lr *s, int px, int py, int *lx, int *ly)
     if (py < -32768) py = -32768;
     if (py > 32767)  py = 32767;
 
-    dx = (int)(((long)(px + 0x8000) * s->out_w) >> 16);
-    dy = (int)(((long)(py + 0x8000) * s->out_h) >> 16);
-    if (dx < 0) dx = 0;
-    if (dy < 0) dy = 0;
-    if (dx >= s->out_w) dx = s->out_w - 1;
-    if (dy >= s->out_h) dy = s->out_h - 1;
+    {
+        int k = s->hd_scale > 1 ? s->hd_scale : 1;
+        dx = (int)(((long)(px + 0x8000) * s->out_w) >> 16);
+        dy = (int)(((long)(py + 0x8000) * s->out_h) >> 16);
+        if (s->letterbox) {
+            dx -= s->game_x * k;
+            dy -= s->game_y * k;
+        }
+        if (dx < 0) dx = 0;
+        if (dy < 0) dy = 0;
+        dx /= k;
+        dy /= k;
+        if (dx >= s->native_w) dx = s->native_w - 1;
+        if (dy >= s->native_h) dy = s->native_h - 1;
+    }
 
     switch (s->rotation) {
     case 90:
@@ -2301,7 +2991,7 @@ static void lr_read_joypad(nj_lr *s)
     }
 
     memset(pressed, 0, sizeof pressed);
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < (int)(sizeof(lr_button_id) / sizeof(lr_button_id[0])); i++) {
         int id = (int)lr_button_id[i];
         if (s->button_key[i] == NJ_KEY_NONE) continue;
         if (lr_pad_down(s, mask, (unsigned)id)) {
@@ -2329,6 +3019,7 @@ static void lr_read_joypad(nj_lr *s)
         int is = pressed[k];
         if (is == was) continue;
         s->key_down[k] = (unsigned char)is;
+        if (is) s->fastload_active = 0;  /* the player is in control now */
         (void)lr_push_event(s, is ? NJ_EV_KEY_DOWN : NJ_EV_KEY_UP,
                             (nj_u1)k, 0, 0);
     }
@@ -2696,6 +3387,74 @@ static void lr_sleep_ms(void *ud, nj_u4 ms)
     }
     if (s->phase == LR_PHASE_RUN) {
         unsigned long long target = lr_virtual_ms(s) + ms;
+#if NJ_LR_PROFILE_TIMING
+        uint64_t pf_t = lr_real_us();
+#endif
+        /*
+         * Sub-frame sleeps are served in wall time.
+         *
+         * The virtual clock advances once per retro_run() call (one 60 Hz
+         * frontend frame).  Waiting for it rounds every Thread.sleep(1..16)
+         * up to a whole frame: a title that polls with sleep(5) - and J2ME
+         * titles do this constantly - then runs its loop at ~60 Hz instead
+         * of ~200 Hz, which reads as a permanently low frame rate while the
+         * CPU sits idle.  Sleeping the requested wall time here costs the
+         * same CPU and lets the next retro_run() add the elapsed time to the
+         * clock, so pace, pause, the frame rate limit and save states keep
+         * working for the long sleeps that still use the clock.
+         *
+         * Falls back to the clock when the frontend is not running (pause),
+         * under deterministic timing, and when a state request is queued.
+         */
+        if (s->sleep_realtime && ms <= 16u &&
+            !s->deterministic && !s->stop &&
+            s->req_kind == LR_REQ_NONE && s->last_run_us != 0 &&
+            lr_real_us() - s->last_run_us < 100000ull) {
+            if (s->fastforward) {
+                /* Fast-forward must run as fast as the host allows. */
+                lr_mutex_unlock(&s->lock);
+                return;
+            }
+            {
+                unsigned nap = ms;
+
+                /*
+                 * Fast loading: the loader polls with sleep(5) for each
+                 * chunk.  Serve those in a millisecond until the player has
+                 * touched the controls, so the loading screen does not spend
+                 * most of its wall time parked.  Long sleeps, pause and the
+                 * clock-driven paths are untouched.
+                 */
+                if ((s->fastload == 2 ||
+                     (s->fastload == 1 && s->fastload_active)) && ms > 1u &&
+                    s->load_start_us != 0 &&
+                    lr_real_us() - s->load_start_us < 600000000ull) {
+                    nap = 1u;
+                }
+                lr_mutex_unlock(&s->lock);
+#if NJ_LR_PROFILE_TIMING
+                if ((s->pf_sleep_calls & 127u) == 0u) {
+                    lr_prof_log_top(s, "sleeptop");
+                }
+#endif
+                lr_real_sleep(nap);
+            }
+            lr_mutex_lock(&s->lock);
+#if NJ_LR_PROFILE_TIMING
+            {
+                uint64_t waited = lr_real_us() - pf_t;
+                s->pf_idle_us += waited;
+                s->pf_sleep_calls++;
+                s->pf_sleep_req_ms += ms;
+                s->pf_sleep_wait_us += waited;
+                s->pf_sleep_le16++;
+                if (waited > s->pf_sleep_max_us) s->pf_sleep_max_us = waited;
+            }
+#endif
+            lr_cond_broadcast(&s->cond);
+            lr_mutex_unlock(&s->lock);
+            return;
+        }
         /* A request interrupts a host wait, without advancing game time.
          * The scheduler has already parked the Java thread and returns to
          * the outer frame boundary where snapshotting is safe. */
@@ -2711,6 +3470,17 @@ static void lr_sleep_ms(void *ud, nj_u4 ms)
             s->hw.parked = 0;
 #endif
         }
+#if NJ_LR_PROFILE_TIMING
+        {
+            uint64_t waited = lr_real_us() - pf_t;
+            s->pf_idle_us += waited;
+            s->pf_sleep_calls++;
+            s->pf_sleep_req_ms += ms;
+            s->pf_sleep_wait_us += waited;
+            if (ms <= 16u) s->pf_sleep_le16++; else s->pf_sleep_gt16++;
+            if (waited > s->pf_sleep_max_us) s->pf_sleep_max_us = waited;
+        }
+#endif
         lr_mutex_unlock(&s->lock);
         return;
     }
@@ -2731,6 +3501,32 @@ static void lr_idle(void *ud)
         s->load_ms += 1;
     } else if (s->phase == LR_PHASE_RUN) {
         unsigned long long target = lr_virtual_ms(s) + 1;
+#if NJ_LR_PROFILE_TIMING
+        uint64_t pf_t = lr_real_us();
+#endif
+        /*
+         * frame_pace() calls idle() once per frame to give the RTOS a
+         * chance, not to wait for the next 60 Hz tick.  Waiting for the
+         * clock here parks the VM thread for a whole frontend frame after
+         * each 8 ms slice of Java, which is ~40% of the CPU on a device
+         * whose frontend just waits for vsync.  Yield for a millisecond
+         * instead; keep the clock wait when the frontend is gone (pause),
+         * under deterministic timing or while a state request needs the
+         * frame boundary.
+         */
+        if (s->sleep_realtime && !s->deterministic && !s->fastforward &&
+            !s->stop && s->req_kind == LR_REQ_NONE && s->last_run_us != 0 &&
+            lr_real_us() - s->last_run_us < 100000ull) {
+            lr_mutex_unlock(&s->lock);
+            lr_real_sleep(1);
+            lr_mutex_lock(&s->lock);
+#if NJ_LR_PROFILE_TIMING
+            s->pf_idle_us += lr_real_us() - pf_t;
+            s->pf_idle_calls++;
+#endif
+            lr_mutex_unlock(&s->lock);
+            return;
+        }
         /* A pending request blocks the frontend: advance the clock so a
          * frame that busy-waits on the virtual clock can reach its boundary
          * and the request gets served.  The advance is bounded; a load
@@ -2753,6 +3549,10 @@ static void lr_idle(void *ud)
             s->hw.parked = 0;
 #endif
         }
+#if NJ_LR_PROFILE_TIMING
+        s->pf_idle_us += lr_real_us() - pf_t;
+        s->pf_idle_calls++;
+#endif
     }
     lr_mutex_unlock(&s->lock);
     if (s->phase == LR_PHASE_STOP) lr_real_sleep(1);
@@ -2777,7 +3577,129 @@ static void lr_display_present(void *ud, int x, int y, int w, int h)
     if (!s || !s->back || !s->front) return;
 
     lr_mutex_lock(&s->lock);
+#if NJ_LR_PROFILE_TIMING
+    {
+        uint64_t t = lr_real_us();
+        lr_blit(s, x, y, w, h);
+        s->pf_blit_us += lr_real_us() - t;
+    }
+#else
     lr_blit(s, x, y, w, h);
+#endif
+    if (s->hd_scale > 1 && s->hd_front)
+        lr_hd_from_logical_locked(s);
+#if NJ_LR_PROFILE_TIMING
+    s->pf_blits++;
+#endif
+    s->posted++;
+    lr_cond_broadcast(&s->cond);
+    lr_mutex_unlock(&s->lock);
+}
+
+/* Physical-resolution screen mirror (ARGB8888, fb_w*2 x fb_h*2) -> fixed
+ * output frame (RGB565 or XRGB8888 depending on the negotiated frontend
+ * format).  Rotation and letterbox match lr_blit()/lr_hd_from_logical(). */
+static void lr_display_hd(void *ud, const nj_surface *frame)
+{
+    nj_lr *s = (nj_lr *)ud;
+    int k, W, H, x, y, gx, gy;
+    size_t bpp, out_row;
+
+    if (!s || !frame || !frame->pixels || !s->hd_front || s->hd_scale <= 1)
+        return;
+    if (frame->format != NJ_PIXFMT_ARGB8888) return;
+    k = s->hd_scale;
+    W = s->fb_w * k;
+    H = s->fb_h * k;
+    if (frame->width != W || frame->height != H ||
+        frame->stride < W * 4 || (frame->stride & 3) != 0 ||
+        ((uintptr_t)frame->pixels & 3u) != 0)
+        return;
+
+    bpp = (size_t)s->bpp;
+    out_row = (size_t)s->out_w * bpp;
+    gx = s->game_x * k;
+    gy = s->game_y * k;
+
+    lr_mutex_lock(&s->lock);
+    memset(s->hd_front, 0, out_row * (size_t)s->out_h);
+    if (s->rotation == 0) {
+        for (y = 0; y < H; ++y) {
+            const unsigned char *src =
+                (const unsigned char *)frame->pixels +
+                (size_t)y * (size_t)frame->stride;
+            unsigned char *dst = s->hd_front +
+                (size_t)(gy + y) * out_row + (size_t)gx * bpp;
+            if (bpp == 2)
+                lr_565_row_from_argb((nj_u2 *)dst,
+                                     (const nj_u4 *)src, W);
+            else
+                memcpy(dst, src, (size_t)W * 4u);
+        }
+    } else if (s->rotation == 180) {
+        for (y = 0; y < H; ++y) {
+            const unsigned char *src =
+                (const unsigned char *)frame->pixels +
+                (size_t)y * (size_t)frame->stride;
+            unsigned char *dst = s->hd_front +
+                (size_t)(gy + (H - 1 - y)) * out_row +
+                (size_t)gx * bpp;
+            if (bpp == 2) {
+                const nj_u4 *s32 = (const nj_u4 *)src;
+                nj_u2 *d16 = (nj_u2 *)dst;
+                for (x = 0; x < W; ++x)
+                    d16[W - 1 - x] = lr_argb_to_565(s32[x]);
+            } else {
+                const nj_u4 *s32 = (const nj_u4 *)src;
+                nj_u4 *d32 = (nj_u4 *)dst;
+                for (x = 0; x < W; ++x)
+                    d32[W - 1 - x] = s32[x];
+            }
+        }
+    } else if (s->rotation == 90) {
+        /* dx = H-1-y, dy = x: each source column writes one forward row. */
+        const nj_u4 *p32 = (const nj_u4 *)frame->pixels;
+        size_t stride32 = (size_t)frame->stride / 4u;
+        for (x = 0; x < W; ++x) {
+            if (bpp == 2) {
+                nj_u2 *d16 = (nj_u2 *)(s->hd_front +
+                    (size_t)(gy + x) * out_row + (size_t)gx * bpp);
+                int col = 0;
+                for (y = H - 1; y >= 0; --y)
+                    d16[col++] = lr_argb_to_565(
+                        p32[(size_t)y * stride32 + (size_t)x]);
+            } else {
+                nj_u4 *d32 = (nj_u4 *)(s->hd_front +
+                    (size_t)(gy + x) * out_row + (size_t)gx * bpp);
+                int col = 0;
+                for (y = H - 1; y >= 0; --y)
+                    d32[col++] = p32[(size_t)y * stride32 + (size_t)x];
+            }
+        }
+    } else { /* 270: dx = y, dy = W-1-x */
+        const nj_u4 *p32 = (const nj_u4 *)frame->pixels;
+        size_t stride32 = (size_t)frame->stride / 4u;
+        for (x = 0; x < W; ++x) {
+            if (bpp == 2) {
+                nj_u2 *d16 = (nj_u2 *)(s->hd_front +
+                    (size_t)(gy + (W - 1 - x)) * out_row +
+                    (size_t)gx * bpp);
+                int col = 0;
+                for (y = 0; y < H; ++y)
+                    d16[col++] = lr_argb_to_565(
+                        p32[(size_t)y * stride32 + (size_t)x]);
+            } else {
+                nj_u4 *d32 = (nj_u4 *)(s->hd_front +
+                    (size_t)(gy + (W - 1 - x)) * out_row +
+                    (size_t)gx * bpp);
+                int col = 0;
+                for (y = 0; y < H; ++y)
+                    d32[col++] = p32[(size_t)y * stride32 + (size_t)x];
+            }
+        }
+    }
+    /* Keep the logical front current for save-state compatibility. */
+    lr_blit(s, 0, 0, s->fb_w, s->fb_h);
     s->posted++;
     lr_cond_broadcast(&s->cond);
     lr_mutex_unlock(&s->lock);
@@ -2876,6 +3798,11 @@ static void lr_port_init(nj_lr *s)
     }
     s->port.display_init = lr_display_init;
     s->port.display_present = lr_display_present;
+    s->port.hd_present_any_surface = 0;
+    if (s->hd_scale > 1) {
+        s->port.display_hd = lr_display_hd;
+        s->port.render_scale = s->hd_scale;
+    }
     s->port.input_poll = lr_input_poll;
     s->port.input_push = lr_input_push;
     s->port.log = lr_port_log;
@@ -2917,17 +3844,24 @@ static void lr_port_init(nj_lr *s)
         s->deterministic =
             strcmp(lr_option(s, "nano_j2me_deterministic", "disabled"),
                    "enabled") == 0;
-        const char *fps = lr_option(s, "nano_j2me_fps", "30");
-        int cap = fps ? atoi(fps) : 30;
+        const char *fps = lr_option(s, "nano_j2me_fps", "60");
+        int cap = fps ? atoi(fps) : 60;
         if (s->deterministic) {
             /* One frontend call is one 60 Hz tick; a title that paces itself
              * slower would not present a frame on every tick and the
              * deterministic handshake would stall. */
             cap = 60;
         }
+#ifdef NJ_LR_TEST_FPS
+        /* Diagnostic A/B build: ignore whatever the frontend stored. */
+        cap = NJ_LR_TEST_FPS;
+#endif
         if (cap < 0) cap = 0;
         if (cap > 240) cap = 240;
         s->port.fps_cap = cap;
+#if NJ_LR_PROFILE_TIMING
+        s->pf_fps_cap = cap;
+#endif
         lr_log(s, RETRO_LOG_INFO, "frame rate limit: %d fps%s", cap,
                cap == 0 ? " (unlimited)" : "");
         if (s->deterministic) {
@@ -3103,7 +4037,13 @@ static int lr_apply_state(nj_lr *s, const nj_u1 *blob, nj_size size)
     s->last_run_us = 0;   /* time spent loading does not count as a game tick */
     memcpy(s->back, blob + LR_STATE_HEADER, pixels);
     memcpy(s->front, blob + LR_STATE_HEADER + pixels, pixels);
-    memcpy(s->send, s->front, pixels);
+    if (s->hd_scale > 1 && s->hd_front) {
+        lr_hd_from_logical_locked(s);
+        memcpy(s->send, s->hd_front, (size_t)s->out_w * (size_t)s->out_h *
+               (size_t)s->bpp);
+    } else {
+        memcpy(s->send, s->front, pixels);
+    }
     s->posted++;
     s->consumed = 0;
     s->pcm_rd = s->pcm_wr = s->tone_rd = s->tone_wr = 0;
@@ -3272,9 +4212,19 @@ static void lr_run_frames(nj_lr *s)
         if (stop) {
             return;
         }
+#if NJ_LR_PROFILE_TIMING
+        {
+            int rc;
+            lr_prof_frame_start(s);
+            rc = nj_midp_frame(s->vm);
+            lr_prof_frame_done(s);
+            if (rc != NJ_OK) return;
+        }
+#else
         if (nj_midp_frame(s->vm) != NJ_OK) {
             return;
         }
+#endif
     }
 }
 
@@ -3299,7 +4249,13 @@ static int lr_frame_hook(nj_vm *vm, void *ud)
      * lr_run_frames() between two frames instead.
      */
     s->vm_frames++;
+#if NJ_LR_PROFILE_TIMING
+    lr_prof_frame_start(s);
     (void)nj_midp_frame(vm);
+    lr_prof_frame_done(s);
+#else
+    (void)nj_midp_frame(vm);
+#endif
     /*
      * A frontend blocked inside retro_unserialize() or retro_serialize()
      * cannot drive retro_run(), so a MIDlet parked in a blocking native that
@@ -3362,6 +4318,11 @@ static void *lr_vm_thread(void *arg)
         s->load_ready = 1;
         lr_cond_broadcast(&s->cond);
         lr_mutex_unlock(&s->lock);
+#if NJ_LR_PROFILE_TIMING
+        lr_log(s, RETRO_LOG_INFO,
+               "prof load: MIDlet constructed at %llums (%s)",
+               lr_prof_load_ms(s), midlet ? "ok" : "failed");
+#endif
         if (!midlet) {
             const char *why = nj_exception_describe(s->vm);
             /* Unloading while a title runs its game loop inside the
@@ -3390,6 +4351,10 @@ static void *lr_vm_thread(void *arg)
     s->phase = LR_PHASE_RUN;
     lr_cond_broadcast(&s->cond);
     lr_mutex_unlock(&s->lock);
+#if NJ_LR_PROFILE_TIMING
+    lr_log(s, RETRO_LOG_INFO, "prof load: startApp phase at %llums",
+           lr_prof_load_ms(s));
+#endif
     st = nj_vm_start_app_async(s->vm, s->midlet);
 started:
 
@@ -3483,12 +4448,14 @@ static void lr_release_buffers(nj_lr *s)
     free(s->back);
     free(s->front);
     free(s->send);
+    free(s->hd_front);
     free(s->pcm_ring);
     free(s->tone_ring);
     s->jar = NULL;
     s->back = NULL;
     s->front = NULL;
     s->send = NULL;
+    s->hd_front = NULL;
     s->pcm_ring = NULL;
     s->tone_ring = NULL;
     s->jar_size = 0;
@@ -3619,6 +4586,7 @@ static bool lr_load(const struct retro_game_info *info, int resetting)
 
     s->phase = LR_PHASE_LOAD;
     s->stop = 0;
+    s->av_info_sent = 0;
     /*
      * The load clock is anchored per load and continues on the current
      * virtual-clock scale.  The first load starts at zero; a reset unloads
@@ -3632,6 +4600,30 @@ static bool lr_load(const struct retro_game_info *info, int resetting)
      */
     s->load_ms = s->vclock_us / 1000ull;
     s->load_start_us = lr_real_us();
+#if NJ_LR_PROFILE_TIMING
+    s->pf_start_us  = s->load_start_us;
+    s->pf_last_us   = s->load_start_us;
+    s->pf_calls     = 0;
+    s->pf_run_us    = 0;
+    s->pf_vm_us     = 0;
+    s->pf_vm_calls  = 0;
+    s->pf_vm_enter_us = 0;
+    s->pf_long_frames = 0;
+    s->pf_idle_us   = 0;
+    s->pf_sleep_calls = 0;
+    s->pf_sleep_req_ms = 0;
+    s->pf_sleep_wait_us = 0;
+    s->pf_sleep_max_us = 0;
+    s->pf_idle_calls = 0;
+    s->pf_vclock_prev_us = 0;
+    s->pf_blit_us   = 0;
+    s->pf_blits     = 0;
+    s->pf_pcopy_us  = 0;
+    s->pf_audio_us  = 0;
+    s->pf_video_us  = 0;
+    s->pf_first_posted = 0;
+    s->pf_have_stats   = 0;
+#endif
 
 #if NJ_LIBRETRO_HW
     /* Reset rebuilds Java state without replacing the frontend's context.
@@ -3657,6 +4649,11 @@ static bool lr_load(const struct retro_game_info *info, int resetting)
         lr_unload(s);
         return false;
     }
+#if NJ_LR_PROFILE_TIMING
+    lr_log(s, RETRO_LOG_INFO, "prof load: jar %llu KiB read at %llums",
+           (unsigned long long)(s->jar_size / 1024u),
+           lr_prof_load_ms(s));
+#endif
     lr_prepare_directories(s);
 
     if (!lr_video_init(s)) {
@@ -3696,6 +4693,17 @@ static bool lr_load(const struct retro_game_info *info, int resetting)
         lr_unload(s);
         return false;
     }
+#if NJ_LR_PROFILE_TIMING
+    {
+        nj_vm_stats st;
+        memset(&st, 0, sizeof st);
+        nj_vm_get_stats(s->vm, &st);
+        lr_log(s, RETRO_LOG_INFO,
+               "prof load: app opened at %llums (%u classes, heap %lluK used)",
+               lr_prof_load_ms(s), (unsigned)st.classes,
+               (unsigned long long)(st.heap_used / 1024u));
+    }
+#endif
     midlet_class = nj_app_midlet_class(s->app, 0);
     if (!midlet_class) {
         lr_log(s, RETRO_LOG_ERROR, "the manifest names no MIDlet class");
@@ -3762,6 +4770,13 @@ static bool lr_load(const struct retro_game_info *info, int resetting)
         lr_cond_broadcast(&s->cond);
         lr_mutex_unlock(&s->lock);
     }
+#if NJ_LR_PROFILE_TIMING
+    lr_log(s, RETRO_LOG_INFO,
+           "prof load: frontend released at %llums (midlet %s)",
+           lr_prof_load_ms(s),
+           s->load_ready ? (s->midlet ? "constructed" : "failed")
+                         : "still constructing");
+#endif
 
     return true;
 }
@@ -3934,6 +4949,9 @@ RETRO_API void retro_run(void)
 #if NJ_LIBRETRO_HW
     int hw_active = 0, hw_presented = 0;
 #endif
+#if NJ_LR_PROFILE_TIMING
+    uint64_t pf_t0 = lr_real_us();
+#endif
 
     if (!s->loaded) {
         /* The frontend may call retro_run() once before content is loaded
@@ -3948,6 +4966,18 @@ RETRO_API void retro_run(void)
                 s->video_cb(black, 240, 320, 240 * (int)sizeof(uint16_t));
         }
         return;
+    }
+
+    if (!s->av_info_sent) {
+        /* retro_load_game() must not send SET_SYSTEM_AV_INFO on old
+         * Android/BB10 frontends; doing it on the first retro_run() is the
+         * safe point.  This is what makes a 320x320 letterboxed Q10 frame
+         * replace the initial 240x320 geometry. */
+        struct retro_system_av_info av;
+        retro_get_system_av_info(&av);
+        if (s->environ_cb)
+            (void)s->environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av);
+        s->av_info_sent = 1;
     }
 
     if (s->poll_cb) s->poll_cb();
@@ -4039,14 +5069,36 @@ RETRO_API void retro_run(void)
 #endif
 
     if (s->posted > s->consumed) {
-        if (s->front && s->send) {
-            memcpy(s->send, s->front,
-                   (size_t)s->fb_w * (size_t)s->fb_h * (size_t)s->bpp);
+#if NJ_LR_PROFILE_TIMING
+        uint64_t t = lr_real_us();
+#endif
+        if (s->hd_scale > 1 && s->hd_front) {
+            memcpy(s->send, s->hd_front,
+                   (size_t)s->out_w * (size_t)s->out_h * (size_t)s->bpp);
+        } else {
+            lr_present_copy(s);
         }
         s->consumed = s->posted;
+#if NJ_LR_PROFILE_TIMING
+        s->pf_pcopy_us += lr_real_us() - t;
+        if (!s->pf_first_posted) {
+            s->pf_first_posted = 1;
+            lr_log(s, RETRO_LOG_INFO,
+                   "prof load: first frame presented at %llums",
+                   lr_prof_load_ms(s));
+        }
+#endif
     }
 
+#if NJ_LR_PROFILE_TIMING
+    {
+        uint64_t t = lr_real_us();
+        lr_audio_drain(s, s->mix, (int)s->run_frames);
+        s->pf_audio_us += lr_real_us() - t;
+    }
+#else
     lr_audio_drain(s, s->mix, (int)s->run_frames);
+#endif
 
     lr_mutex_unlock(&s->lock);
 
@@ -4056,6 +5108,15 @@ RETRO_API void retro_run(void)
     video_ready = (s->video_cb != NULL && s->send != NULL);
     if (video_ready) {
         int pitch = s->out_w * s->bpp;
+#if NJ_LR_PROFILE_TIMING
+        uint64_t t = lr_real_us();
+#endif
+        /* A finished MIDlet leaves its exit screen behind.  Present a black
+         * frame so the frontend menu/message is visible instead of a frozen
+         * "exiting" screen. */
+        if (s->vm_done && s->send)
+            memset(s->send, 0, (size_t)s->out_w * (size_t)s->out_h *
+                   (size_t)s->bpp);
 #if NJ_LIBRETRO_HW
         if (s->hw.accepted) {
             /* Once hardware was accepted, CPU pointers are never legal video
@@ -4066,6 +5127,9 @@ RETRO_API void retro_run(void)
 #endif
             s->video_cb(s->send, (unsigned)s->out_w, (unsigned)s->out_h,
                         (size_t)pitch);
+#if NJ_LR_PROFILE_TIMING
+        s->pf_video_us += lr_real_us() - t;
+#endif
     }
 
     /* While fast-forwarding the frontend calls us back-to-back.  Without a
@@ -4076,6 +5140,23 @@ RETRO_API void retro_run(void)
         lr_real_sleep(1);
     }
 
+#if NJ_LR_PROFILE_TIMING
+    {
+        uint64_t t = lr_real_us();
+        if (s->batch_cb) {
+            (void)s->batch_cb(s->mix, s->run_frames);
+        } else if (s->sample_cb) {
+            int i;
+            for (i = 0; i < (int)s->run_frames; i++) {
+                s->sample_cb(s->mix[i * 2 + 0], s->mix[i * 2 + 1]);
+            }
+        }
+        s->pf_audio_us += lr_real_us() - t;
+        s->pf_calls++;
+        s->pf_run_us += lr_real_us() - pf_t0;
+        lr_prof_report(s);
+    }
+#else
     if (s->batch_cb) {
         (void)s->batch_cb(s->mix, s->run_frames);
     } else if (s->sample_cb) {
@@ -4084,6 +5165,7 @@ RETRO_API void retro_run(void)
             s->sample_cb(s->mix[i * 2 + 0], s->mix[i * 2 + 1]);
         }
     }
+#endif
 
     if (getenv("NJ_LR_PROF")) {
         uint64_t rms = lr_real_ms();
@@ -4104,8 +5186,23 @@ RETRO_API void retro_run(void)
     shutdown = s->vm_done && !s->shutdown_sent;
     if (shutdown) s->shutdown_sent = 1;
     lr_mutex_unlock(&s->lock);
-    if (shutdown && s->environ_cb) {
-        (void)s->environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
+    if (shutdown) {
+#if defined(NJ_LIBRETRO_NO_SHUTDOWN)
+        /* BB10 RetroArch 1.0.2 can unload the core from inside retro_run()
+         * when it receives SHUTDOWN, which re-enters the core.  Keep the
+         * frontend alive and tell the user where to go. */
+        lr_log(s, RETRO_LOG_INFO,
+               "MIDlet ended; frontend shutdown suppressed");
+        if (s->environ_cb) {
+            struct retro_message msg;
+            msg.msg = "Game ended. Open the RetroArch menu and choose Close Content.";
+            msg.frames = 300;
+            (void)s->environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+        }
+#else
+        if (s->environ_cb)
+            (void)s->environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
+#endif
     }
 }
 

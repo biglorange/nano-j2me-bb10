@@ -82,6 +82,7 @@
 #if NJ_USE_LIBC
 #  include <string.h>
 #  include <stdio.h>
+#  include <stdarg.h>
 #  if !defined(_WIN32)
 #    include <dirent.h>
 #    include <sys/stat.h>
@@ -116,6 +117,65 @@
 #define NJ_RS_BIG_VERSION 1u
 #define NJ_RS_BIG_MAX 4096u      /* implausible counts are treated as corrupt */
 #define NJ_RS_RECORD_MAX (1024u * 1024u)  /* sanity bound on one record */
+
+#ifndef NJ_RMS_DIAG
+#  define NJ_RMS_DIAG 0
+#endif
+
+#if NJ_RMS_DIAG && NJ_USE_LIBC
+static void rms_diag(nj_vm *vm, const char *fmt, ...)
+{
+    char path[512];
+    const char *dir = (vm && vm->port && vm->port->rms_dir)
+                    ? vm->port->rms_dir : ".";
+    FILE *f;
+    va_list ap;
+    int n;
+
+    n = snprintf(path, sizeof(path), "%s/rms-diag.log", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return;
+    }
+    /* The per-game save directory may be unwritable for the app user; keep a
+     * fixed fallback in the world-writable saves root so the diagnostic can
+     * still be collected. */
+    f = fopen("/accounts/1000/shared/misc/retroarch/saves/rms-diag.log", "a");
+    if (!f) {
+        f = fopen(path, "a");
+    }
+    if (!f) {
+        return;
+    }
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static void rms_diag_name(nj_vm *vm, const char *what, const char *name)
+{
+    char hex[3u * 96u + 1u];
+    size_t i, n, h = 0;
+    unsigned char c;
+
+    if (!name) {
+        rms_diag(vm, "%s name=(null)", what);
+        return;
+    }
+    n = strlen(name);
+    for (i = 0; i < n && i < 96u; i++) {
+        c = (unsigned char)name[i];
+        h += (size_t)snprintf(hex + h, sizeof(hex) - h, "%02x", (unsigned)c);
+    }
+    hex[h] = '\0';
+    rms_diag(vm, "%s name='%s' bytes=%u hex=%s",
+             what, name, (unsigned)n, hex);
+}
+#else
+#  define rms_diag(vm, ...) ((void)0)
+#  define rms_diag_name(vm, what, name) ((void)0)
+#endif
 /* The timestamp field.  It replaces the old rsModified boolean, which was
  * written by every save and read by nobody. */
 #define NJ_F_RS_LASTMOD "rsLastModified"   /* J */
@@ -510,6 +570,7 @@ typedef struct rs_reader {
 static void rs_path(nj_vm *vm, const char *name, char *out, nj_u4 cap)
 {
     const char *dir = (vm->port && vm->port->rms_dir) ? vm->port->rms_dir : ".";
+    const char *orig = name;
     nj_u4 n = 0u;
     int first = 1;
 
@@ -541,6 +602,8 @@ static void rs_path(nj_vm *vm, const char *name, char *out, nj_u4 cap)
         out[n++] = 's';
     }
     out[n] = '\0';
+    rms_diag_name(vm, "rs_path", orig);
+    rms_diag(vm, "rs_path out='%s'", out);
 }
 
 /*
@@ -579,6 +642,11 @@ static int w_open(nj_vm *vm, rs_writer *w, const char *path)
     }
 #if NJ_USE_LIBC
     w->fp = fopen(path, "wb");
+    if (!w->fp) {
+        int e = errno;
+        rms_diag(vm, "w_open FAIL path='%s' errno=%d", path, e);
+        (void)e;
+    }
     return w->fp != NULL;
 #else
     return 0;
@@ -691,7 +759,10 @@ static int w_close(rs_writer *w)
 #if NJ_USE_LIBC
     else if (w->fp) {
         if (fclose(w->fp) != 0) {
+            int e = errno;
             ok = 0;
+            rms_diag(w->vm, "w_close FAIL errno=%d", e);
+            (void)e;
         }
         w->fp = NULL;
     }
@@ -713,6 +784,11 @@ static int r_open(nj_vm *vm, rs_reader *r, const char *path)
     }
 #if NJ_USE_LIBC
     r->fp = fopen(path, "rb");
+    if (!r->fp) {
+        int e = errno;
+        rms_diag(vm, "r_open FAIL path='%s' errno=%d", path, e);
+        (void)e;
+    }
     return r->fp != NULL;
 #else
     return 0;
@@ -1025,9 +1101,12 @@ static nj_status rs_save(nj_vm *vm, nj_ref rs, int mutated)
         return NJ_ERR;
     }
     if (nj_string_to_utf8(name, nbuf, (int)sizeof(nbuf)) <= 0) {
+        rms_diag(vm, "save name-to-utf8 FAIL");
         return NJ_ERR;
     }
     rs_path(vm, nbuf, path, (nj_u4)sizeof(path));
+    rms_diag_name(vm, "save", nbuf);
+    rms_diag(vm, "save path='%s' mutated=%d", path, mutated);
 
     /* Read the old value, or the mutation time, but do not publish the new
      * time yet: if the write below fails, the store was not modified and its
@@ -1035,6 +1114,7 @@ static nj_status rs_save(nj_vm *vm, nj_ref rs, int mutated)
     ts = mutated ? nj_now_ms(vm) : rs_getl(vm, rs, NJ_F_RS_LASTMOD);
 
     if (!w_open(vm, &w, path)) {
+        rms_diag(vm, "save FAIL open path='%s'", path);
         return nj_throw(vm, "javax/microedition/rms/RecordStoreException",
                         "cannot open the record store file for writing");
     }
@@ -1108,12 +1188,14 @@ static nj_status rs_save(nj_vm *vm, nj_ref rs, int mutated)
         w_u8(&w, ts);
     }
     if (!w_close(&w)) {
+        rms_diag(vm, "save FAIL close path='%s'", path);
         return nj_throw(vm, "javax/microedition/rms/RecordStoreException",
                         "cannot write the record store file");
     }
     if (mutated) {
         rs_setl(vm, rs, NJ_F_RS_LASTMOD, ts);
     }
+    rms_diag(vm, "save ok path='%s' count=%d", path, (int)n);
     return NJ_OK;
 }
 
@@ -1137,11 +1219,15 @@ static void rs_load(nj_vm *vm, nj_ref rs)
         return;
     }
     if (nj_string_to_utf8(name, nbuf, (int)sizeof(nbuf)) <= 0) {
+        rms_diag(vm, "load name-to-utf8 FAIL");
         return;
     }
     rs_path(vm, nbuf, path, (nj_u4)sizeof(path));
+    rms_diag_name(vm, "load", nbuf);
+    rms_diag(vm, "load path='%s'", path);
 
     if (!r_open(vm, &r, path)) {
+        rms_diag(vm, "load MISSING path='%s'", path);
         return;
     }
     if (r_bytes(&r, magic, 4u) != 4u ||
@@ -1158,6 +1244,8 @@ static void rs_load(nj_vm *vm, nj_ref rs)
     }
     next_id = r_u2(&r);
     count = r_u2(&r);
+    rms_diag(vm, "load header version=%u next_id=%u count=%u",
+             (unsigned)version, (unsigned)next_id, (unsigned)count);
     if (count > 4096u) {
         count = 0u;   /* implausible header: treat as empty */
     }
@@ -1194,6 +1282,9 @@ static void rs_load(nj_vm *vm, nj_ref rs)
         has_trailer = 1;
     }
     r_close(&r);
+    rms_diag(vm, "load done path='%s' parsed=%u/%u trailer=%d last_modified=%lld",
+             path, (unsigned)i, (unsigned)count, has_trailer,
+             (long long)last_modified);
 
     if (!has_trailer) {
         /* A version 1 file from before the trailer existed.  Its records are
@@ -1243,6 +1334,7 @@ static nj_ref rs_open_common_body(nj_vm *vm, nj_ref name, int create_if_missing)
         return NULL;
     }
     if (nj_string_to_utf8(name, nbuf, (int)sizeof(nbuf)) <= 0) {
+        rms_diag(vm, "open name-to-utf8 FAIL");
         return NULL;
     }
     rs = rs_find_open(vm, name);
@@ -1277,8 +1369,13 @@ static nj_ref rs_open_common_body(nj_vm *vm, nj_ref name, int create_if_missing)
 #endif
     }
     if (!exists && !create_if_missing) {
+        rms_diag_name(vm, "open MISSING", nbuf);
+        rms_diag(vm, "open path='%s'", path);
         return NULL;
     }
+    rms_diag_name(vm, "open", nbuf);
+    rms_diag(vm, "open path='%s' create=%d exists=%d",
+             path, create_if_missing, exists);
 
     rs = nj_object_new(vm, NJ_C_RECORDSTORE);
     if (!rs) {
@@ -1785,6 +1882,7 @@ NJFN(rs_listNames)
     /* MIDP returns null when no stores exist.  Walk the same directory used
      * by rs_path(), including closed stores from earlier VM sessions. */
     ret->r = NULL;
+    rms_diag(vm, "list dir='%s'", dir);
     if (use_port) {
         if (port->dir_open(port->ud, dir, &handle) != 0) {
             return NJ_OK;
@@ -1851,6 +1949,7 @@ NJFN(rs_listNames)
             continue;
         }
         name[len - 4u] = '\0';
+        rms_diag(vm, "list entry='%s'", name);
         s = nj_string_new(vm, name);
         if (!s || !vec_add(vm, names, s)) {
             st = vm->exception ? NJ_ERR : nj_throw_oom(vm);
@@ -1863,6 +1962,7 @@ NJFN(rs_listNames)
         goto done;
     }
     count = vec_size(vm, names);
+    rms_diag(vm, "list count=%d", (int)count);
     if (vm->exception) {
         st = NJ_ERR;
         goto done;

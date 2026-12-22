@@ -13,6 +13,11 @@ if(NJ_BUILD_CLI)
   if(WIN32)
     target_link_libraries(nj2me-cli PRIVATE shell32)
   endif()
+  # QNX keeps the socket API in libsocket, not libc (same reason the libretro
+  # core links it explicitly).
+  if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
+    target_link_libraries(nj2me-cli PRIVATE socket)
+  endif()
   set_target_properties(nj2me-cli PROPERTIES OUTPUT_NAME nj2me)
   install(TARGETS nj2me-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   # A desktop entry, so the client can be started from a menu: bare `nj2me`
@@ -124,6 +129,10 @@ if(NJ_BUILD_LIBRETRO)
   target_include_directories(nano_j2me_libretro PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/port/libretro)
   target_link_libraries(nano_j2me_libretro PRIVATE nj2me)
+  # QNX keeps the socket API in libsocket, not libc.
+  if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
+    target_link_libraries(nano_j2me_libretro PRIVATE socket)
+  endif()
   option(NJ_LIBRETRO_BLUEZ "Enable Bluetooth on native Linux builds with BlueZ" ON)
   if(NJ_LIBRETRO_BLUEZ AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
     find_package(PkgConfig QUIET)
@@ -146,6 +155,29 @@ if(NJ_BUILD_LIBRETRO)
   if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries(nano_j2me_libretro PRIVATE Threads::Threads)
+  endif()
+  if(NJ_LIBRETRO_NO_SHUTDOWN)
+    target_compile_definitions(nano_j2me_libretro PRIVATE
+      NJ_LIBRETRO_NO_SHUTDOWN=1)
+  endif()
+  if(NJ_LIBRETRO_PROFILE_TIMING)
+    target_compile_definitions(nano_j2me_libretro PRIVATE
+      NJ_LR_PROFILE_TIMING=1)
+  endif()
+  if(NOT NJ_LIBRETRO_TEST_FPS STREQUAL "")
+    target_compile_definitions(nano_j2me_libretro PRIVATE
+      NJ_LR_TEST_FPS=${NJ_LIBRETRO_TEST_FPS})
+  endif()
+  if(NOT NJ_LIBRETRO_TEST_FASTLOAD STREQUAL "")
+    target_compile_definitions(nano_j2me_libretro PRIVATE
+      NJ_LR_TEST_FASTLOAD=${NJ_LIBRETRO_TEST_FASTLOAD})
+  endif()
+  if(NJ_LIBRETRO_LETTERBOX STREQUAL "enabled")
+    target_compile_definitions(nano_j2me_libretro PRIVATE
+      NJ_LR_DEFAULT_LETTERBOX="enabled")
+  elseif(NJ_LIBRETRO_LETTERBOX STREQUAL "disabled")
+    target_compile_definitions(nano_j2me_libretro PRIVATE
+      NJ_LR_DEFAULT_LETTERBOX="disabled")
   endif()
   target_compile_options(nano_j2me_libretro PRIVATE -Wall -Wextra -Werror=format)
   if(NOT MSVC)

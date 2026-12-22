@@ -604,7 +604,24 @@ nj_status nj_midp_frame(nj_vm *vm)
 
     /* ---- background threads ---- */
     {
-        nj_status st = nj_scheduler_frame(vm, 8u);
+        /*
+         * The slice a frame gives to Java has to scale with the frame itself.
+         * A fixed 8 ms is half of a 60 Hz frame but a quarter of a 30 fps one,
+         * and the budget is checked against the virtual clock, which moves in
+         * whole frontend ticks: at 30 fps a fixed 8 ms lets the title run for
+         * one 16.7 ms tick and then idles the rest of the 33 ms frame, halving
+         * interpreter throughput for exactly the titles that need it.
+         * Reserve 3 ms for the paint and present and give the rest to the
+         * scheduler; uncapped keeps a bounded 16 ms slice.
+         */
+        int cap = nj_vm_frame_cap(vm);
+        nj_u4 budget = 16u;
+
+        if (cap > 0 && cap <= 240) {
+            nj_u4 period = (nj_u4)(1000u / (unsigned)cap);
+            budget = period > 4u ? period - 3u : 1u;
+        }
+        nj_status st = nj_scheduler_frame(vm, budget);
         if (st != NJ_OK && st != NJ_ERR_HALT && st != NJ_ERR_YIELD &&
             st != NJ_ERR_TIMEOUT) {
             return frame_return(vm, st);

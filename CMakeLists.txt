@@ -53,6 +53,16 @@ outside their own platform, so this costs a compile and nothing else)" ON)
 option(NJ_BUILD_GLES2_ACCEL
        "Build the optional port-side GLES2 backend (requires NJ_ENABLE_GFX_ACCEL=1)" OFF)
 option(NJ_BUILD_LIBRETRO_HW "Enable optional proc-loaded libretro hardware rendering" OFF)
+option(NJ_LIBRETRO_NO_SHUTDOWN
+       "Do not ask the frontend to shut down when a MIDlet exits" OFF)
+option(NJ_LIBRETRO_PROFILE_TIMING
+       "Diagnostic build: log per-stage wall times and VM counters" OFF)
+set(NJ_LIBRETRO_TEST_FPS "" CACHE STRING
+    "Diagnostic A/B: force this frame rate cap, ignoring the core option")
+set(NJ_LIBRETRO_TEST_FASTLOAD "" CACHE STRING
+    "Diagnostic A/B: force fast-load mode 0/1/2, ignoring the core option")
+set(NJ_LIBRETRO_LETTERBOX "auto" CACHE STRING
+    "Default letterbox mode: auto (QNX enabled), enabled, disabled")
 if(NJ_BUILD_LIBRETRO_HW AND (NOT NJ_BUILD_LIBRETRO OR NOT NJ_BUILD_GLES2_ACCEL))
   message(FATAL_ERROR "NJ_BUILD_LIBRETRO_HW requires NJ_BUILD_LIBRETRO and NJ_BUILD_GLES2_ACCEL")
 endif()
