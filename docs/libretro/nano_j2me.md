@@ -240,6 +240,9 @@ applied immediately. Defaults are bold.
 | Java heap (`nano_j2me_heap`) | **auto**, 16, 32, 64, 128 | MB; auto selects host RAM / 16, clamped to 32–64 MB in 8 MB steps; unknown RAM uses 32 MB |
 | Font (`nano_j2me_font`) | **auto**, system, builtin | external TrueType font selection, see below |
 | Deterministic timing (`nano_j2me_deterministic`) | **disabled**, enabled | fixed 60 Hz virtual clock, 60 fps cap and counter-seeded default `Random`; two runs with the same input then present identical frames for frame-driven titles. See *Deterministic timing* below |
+| Short sleep handling (`nano_j2me_sleep`) | **realtime**, frame | serve `Thread.sleep()` shorter than one 60 Hz frame in wall time or round to the next frontend tick |
+| Fast loading (`nano_j2me_fastload`) | loading, **always**, disabled | compress short sleeps to 1 ms for loading or the whole session |
+| Square-screen letterbox (`nano_j2me_letterbox`) | enabled, **disabled** (QNX/BB10 builds default **enabled**) | center the 3:4 MIDlet canvas in a square output |
 | Audio output (`nano_j2me_sound`) | **enabled**, disabled | PCM and tone output |
 | Touchscreen pointer (`nano_j2me_pointer`) | **enabled**, disabled | canvas pointer events |
 | Vibration (`nano_j2me_rumble`) | **auto**, half, strong, disabled | motor choice or half intensity |
@@ -254,6 +257,10 @@ applied immediately. Defaults are bold.
 | Button R (`nano_j2me_btn_r`) | **GAME_B**, any binding below | R key |
 | Button Select (`nano_j2me_btn_select`) | **0**, any binding below | Select key |
 | Button Start (`nano_j2me_btn_start`) | **5**, any binding below | Start key |
+| Button L3 (`nano_j2me_btn_l3`) | **0**, any binding below | L3 key |
+| Button R3 (`nano_j2me_btn_r3`) | **POUND**, any binding below | R3 key |
+| Button L2 (`nano_j2me_btn_l2`) | **1**, any binding below | L2 key |
+| Button R2 (`nano_j2me_btn_r2`) | **7**, any binding below | R2 key |
 
 Screen size is emulated by the runtime, not scaled by the frontend: the MIDlet
 paints its canvas at the selected size and the reported geometry changes with
