@@ -487,11 +487,13 @@ if(EXISTS ${NJ_FIXTURES}/blockdemo.jar)
                    ${NJ_FIXTURES}/nokiademo.jar)
   add_test(NAME check_corpus_size_retry
            COMMAND ${CMAKE_COMMAND} -E env
+                   NJ_BIN=$<TARGET_FILE:nj2me-cli>
                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_corpus_size_retry.sh
                    ${NJ_FIXTURES}/sizedemo.jar)
   set_tests_properties(check_corpus_size_retry PROPERTIES TIMEOUT 300)
   add_test(NAME check_flat_wording
            COMMAND ${CMAKE_COMMAND} -E env
+                   NJ_BIN=$<TARGET_FILE:nj2me-cli>
                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_flat_wording.sh
                    ${NJ_FIXTURES}/flatdemo.jar)
   set_tests_properties(check_flat_wording PROPERTIES TIMEOUT 300)

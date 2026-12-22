@@ -10,6 +10,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_play.c)
   if(NJ_JAVAC)
     add_test(NAME test_input_effect
       COMMAND ${CMAKE_COMMAND} -E env NJ_FRAMES=400 NJ_INKEY=150
+              NJ_BIN=$<TARGET_FILE:nj2me-cli>
               ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_input_effect.sh
               ${NJ_FIXTURES}/keysdemo.jar)
     set_tests_properties(test_input_effect PROPERTIES TIMEOUT 180)
@@ -28,7 +29,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_play.c)
     # shared their names with the nj_port.h enum and shadowed it.  The fixture
     # prints the code it was handed, so this compares against Canvas's numbers.
     add_test(NAME test_key_codes
-      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_key_codes.sh
+      COMMAND ${CMAKE_COMMAND} -E env NJ_BIN=$<TARGET_FILE:nj2me-cli>
+              ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_key_codes.sh
               ${NJ_FIXTURES}/keysdemo.jar)
     set_tests_properties(test_key_codes PROPERTIES TIMEOUT 180)
     # JSR 179: the location fixture drives the emulated provider and every
