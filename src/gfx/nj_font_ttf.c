@@ -175,6 +175,7 @@ int nj_fontset_use_ttf(nj_fontset *fs, const nj_u1 *data, nj_u4 len,
             if (faces[slot] == NULL) {
                 return 0;
             }
+            nj_ttf_enable_coverage_boost(faces[slot]);
             built++;
         }
     }

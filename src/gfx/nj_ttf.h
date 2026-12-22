@@ -97,6 +97,12 @@ nj_ttf *nj_ttf_open(void *mem, nj_size mem_bytes,
  */
 int nj_ttf_font(nj_ttf *t, nj_font *out, int style, int size);
 
+/* Enable a mild (125%) coverage gain on rasterised glyph rows for this face.
+ * Used by the MIDP TTF fontset to improve thin-stroke visibility at small
+ * logical sizes; the raw nj_ttf API leaves this disabled. Glyph boxes,
+ * advances and metrics are unchanged. */
+void nj_ttf_enable_coverage_boost(nj_ttf *t);
+
 /* Enable lazy physical-size rerasterisation in nj_font instances produced
  * by subsequent nj_ttf_font calls. The allocator owns the cached face. */
 void nj_ttf_enable_scaled_face(nj_ttf *t, nj_font_alloc_fn alloc, void *ud);

@@ -158,6 +158,7 @@ struct nj_ttf {
     int default_adv;
     int loca_long;
     int style;          /* the NJ_FONT_STYLE_* the cache was built for */
+    int coverage_boost; /* MIDP face: 125% coverage gain for readability */
 
     ttf_slice cmap;
     ttf_slice loca;
@@ -1560,6 +1561,12 @@ static int ttf_raster(nj_ttf *t, nj_u1 *dst, int w, int h)
             /* rowacc is in 1/32 px: NJ_TTF_SUBSCAN full pixels = 512 units. */
             nj_u4 cov = (t->rowacc[q] * 255u + 256u) /
                         (nj_u4)(NJ_TTF_SUBSCAN * NJ_TTF_ONE);
+            if (t->coverage_boost && cov > 0u && cov < 255u) {
+                /* 125% coverage gain, rounded; thin-stroke visibility at
+                 * MIDP text sizes without moving or expanding the glyph box. */
+                cov = (cov * 5u + 2u) / 4u;
+                if (cov > 255u) cov = 255u;
+            }
             dst[(nj_size)r * (nj_size)w + (nj_size)q] = (nj_u1)cov;
         }
     }
@@ -2100,6 +2107,13 @@ static const nj_font *ttf_scaled_face(void *ud, int scale)
     }
     t->hd_scale = scale;
     return &t->hd_font;
+}
+
+void nj_ttf_enable_coverage_boost(nj_ttf *t)
+{
+    if (t) {
+        t->coverage_boost = 1;
+    }
 }
 
 void nj_ttf_enable_scaled_face(nj_ttf *t, nj_font_alloc_fn alloc, void *ud)
