@@ -25,6 +25,8 @@
  *                      is the stricter, faster starvation check.
  *   --audio-required   fail unless the core emits at least one nonzero sample
  *   --input-check      drive joypad/keyboard/pointer and require the core to poll
+ *   --fastforward-unsupported
+ *                      reject GET_FASTFORWARDING and require one query only
  *   --expect-load-fail fail unless retro_load_game rejects the --jar file
  *   --cycle            load/run/unload twice in the same process
  *   --rotation N       expect SET_ROTATION for N degrees (0/90/180/270) or the
@@ -123,6 +125,7 @@ struct config
     * retro_set_environment() call, because that is when a core asks whether
     * the frontend supports bitmask input and a rumble interface. */
    int input_bitmask;
+   int fastforward_unsupported;
    int expect_keychars;
    int rumble_check, strong_only, sensor_check, legacy_options;
    unsigned screen_expect_w;
@@ -238,6 +241,7 @@ struct env_state
     * retro_init(); input_state() then serves the mask query when enabled. */
    int bitmask_supported;
    unsigned long long bitmask_calls;
+   unsigned long long fastforward_calls;
 
    /* RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE and the callbacks it hands out. */
    unsigned sensor_enabled, sensor_disabled, sensor_reads;
@@ -1018,6 +1022,9 @@ static bool RETRO_CALLCONV h_environment(unsigned cmd, void *data)
          return false;
 
       case (RETRO_ENVIRONMENT_GET_FASTFORWARDING & 0xffffu):
+         g.env.fastforward_calls++;
+         if (cfg.fastforward_unsupported)
+            return false;
          if (data)
             *(bool *)data = false;
          return true;
@@ -1905,14 +1912,16 @@ static void print_env_summary(void)
    note("env summary: pixel_format_set=%d(%d) rotation=%d(%u) keyboard_cb=%d "
         "input_descriptors=%d support_no_game=%d perf_level=%d "
         "core_options_v2=%d variable_queries=%llu hits=%llu misses=%llu "
-        "set_geometry=%d set_av_info=%d shutdown=%d log_lines=%d",
+        "set_geometry=%d set_av_info=%d shutdown=%d log_lines=%d "
+        "fastforward_calls=%llu",
         g.env.pixel_format_set, (int)g.env.pixel_format,
         g.env.rotation_set, g.env.rotation, g.env.keyboard_cb_set,
         g.env.input_descriptor_count, g.env.support_no_game_set,
         g.env.performance_level_set, g.env.core_options_v2_calls,
         g.env.get_variable_queries, g.env.get_variable_hits,
         g.env.get_variable_misses, g.env.set_geometry_calls,
-        g.env.set_av_info_calls, g.env.shutdown_requested, g.env.log_lines);
+        g.env.set_av_info_calls, g.env.shutdown_requested, g.env.log_lines,
+        g.env.fastforward_calls);
 
    if (g.env.missing_key_count > 0)
    {
@@ -2736,6 +2745,8 @@ static void usage(FILE *out, const char *argv0)
            "  --input-bitmask    advertise RETRO_ENVIRONMENT_GET_INPUT_BITMASKS "
            "and require\n"
            "                     the core to use the joypad mask query\n"
+           "  --fastforward-unsupported  reject GET_FASTFORWARDING and require\n"
+           "                     the core to query it at most once\n"
            "  --keys PATH        frame:key script (fire/soft1/soft2/arrows/0/5, "
            "pressed@X,Y taps); "
            "drives\n"
@@ -2890,6 +2901,8 @@ static int parse_args(int argc, char **argv)
          cfg.input_check = 1;
          cfg.input_bitmask = 1;
       }
+      else if (strcmp(arg, "--fastforward-unsupported") == 0)
+         cfg.fastforward_unsupported = 1;
       else if (strcmp(arg, "--expect-keychars") == 0 && i + 1 < argc)
       {
          unsigned value;
@@ -3223,6 +3236,17 @@ int main(int argc, char **argv)
       if (completed < cycles)
          note("only %d of %d load cycle(s) completed", completed, cycles);
    }
+
+   if (cfg.fastforward_unsupported && !cfg.expect_load_fail)
+      check("fastforward_unsupported_queried_once",
+            g.env.fastforward_calls == 1,
+            "GET_FASTFORWARDING rejected: calls=%llu expected 1",
+            g.env.fastforward_calls);
+   else if (!cfg.expect_load_fail)
+      check("fastforward_supported_polled",
+            g.env.fastforward_calls > 0,
+            "GET_FASTFORWARDING supported: calls=%llu expected >0",
+            g.env.fastforward_calls);
 
    api.deinit();
    check("av_info_lifecycle", g.env.set_av_info_outside_run == 0,
